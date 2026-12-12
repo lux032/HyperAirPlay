@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperAirPlay</string>
+    <string name="xposed_description">Inject AirPlay 2 speakers (Sonos / HomePod) into HyperOS MiPlay with low-latency A/V sync</string>
+</resources>

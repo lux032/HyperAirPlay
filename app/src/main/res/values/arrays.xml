@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.milink.service</item>
+        <item>com.google.android.youtube</item>
+        <item>com.ss.android.ugc.trill</item>
+        <item>com.ss.android.ugc.aweme</item>
+        <item>tv.danmaku.bili</item>
+        <item>com.bilibili.app.in</item>
+        <item>com.android.chrome</item>
+    </string-array>
+</resources>
