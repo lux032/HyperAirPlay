@@ -1,6 +1,13 @@
 # HyperAirPlay
 
+[![GitHub Release](https://img.shields.io/github/v/release/lux032/HyperAirPlay?style=flat-square&label=Release)](https://github.com/lux032/HyperAirPlay/releases/latest)
+[![GitHub Downloads](https://img.shields.io/github/downloads/lux032/HyperAirPlay/total?style=flat-square&label=Downloads)](https://github.com/lux032/HyperAirPlay/releases/latest)
+[![Android 13+](https://img.shields.io/badge/Android-13%2B%20(arm64--v8a)-3DDC84?style=flat-square)](https://github.com/lux032/HyperAirPlay/releases/latest)
+[![License](https://img.shields.io/github/license/lux032/HyperAirPlay?style=flat-square)](LICENSE)
+
 将局域网内的 **AirPlay 2 音箱（Sonos / HomePod 等）** 原生注入 **小米澎湃OS（HyperOS）与 MIUI 14 控制中心「小米妙播（MiPlay）」及音量条抽屉**，实现零录屏弹窗本机静音捕获、原生音量滑块与侧边实体音量键同步、后台切换零断流、以及针对 **YouTube / TikTok / 抖音 / B站** 的低延迟音画同步（A/V Sync）。
+
+> **直接下载安装**：前往 [**GitHub Releases**](https://github.com/lux032/HyperAirPlay/releases/latest) 下载最新的 `HyperAirPlay-*-arm64-v8a.apk`（已签名，Android 13+ 可直接安装）。
 
 ![HyperAirPlay in Xiaomi MiPlay](docs/screenshot.jpg)
 
