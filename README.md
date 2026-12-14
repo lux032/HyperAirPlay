@@ -15,7 +15,7 @@
 
 - **原生小米妙播融合**：仅 Hook `com.milink.service`（`MiPlayAudioService`），不改动系统分区、不 Hook `SystemUI`，同时兼容 **HyperOS（`AudioDeviceTokenV2`）** 与 **MIUI 14（`AudioDeviceToken`）**。
 - **零弹窗无感音频捕获**：复用 `com.milink.service` 系统权限（`MODIFY_AUDIO_ROUTING` + `CAPTURE_AUDIO_OUTPUT`）通过 `AudioPolicy` Loopback 捕获 44.1kHz 立体声 PCM 并自动静音本机扬声器，无 `MediaProjection` 录屏弹窗，切回本机或蓝牙时自动释放恢复。
-- **低延迟 AirPlay 2 发送引擎**：内嵌 C++ AirPlay 2 音频核心（`airplay2-sender-cpp` via NDK `arm64-v8a`），默认走 **AirPlay 2 Realtime Audio（`type=0x60`，280ms 起始低延迟 + 丢包自适应升档，ALAC 352 帧/包 + HAP Transient + 加密控制/事件通道）**，连接初始安全默认音量 `35%`。
+- **低延迟抗卡顿 AirPlay 2 发送引擎**：内嵌 C++ AirPlay 2 音频核心（`airplay2-sender-cpp` via NDK `arm64-v8a`），默认走 **AirPlay 2 Realtime Audio（`type=0x60`，默认 350ms 均衡档，支持 280/350/500ms 三档预设 + 弱网自适应升档至 500ms，弹性抖动缓冲与平滑淡变防爆音，ALAC 352 帧/包 + HAP Transient + 加密控制/事件通道）**，连接初始安全默认音量 `35%`。
 - **双层音画同步（A/V Sync）与一键校准**：
   - 协议低延迟 + 352 帧（8ms）低缓冲管道 + 切视频 RTSP `FLUSH` 快速清尾音。
   - 伴侣 App 通过 `Settings.Global` + 动态广播 + 只读 `ContentProvider` 实时分发拆分延迟；视频 App 侧零阻塞补偿 `AudioTrack.getTimestamp()` / `AudioTrack.getLatency()` / `AudioManager.getOutputLatency()`。
