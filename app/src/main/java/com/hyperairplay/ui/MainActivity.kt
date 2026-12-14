@@ -30,6 +30,7 @@ import com.google.android.material.card.MaterialCardView
 import com.hyperairplay.databinding.ActivityMainBinding
 import com.hyperairplay.discovery.AirPlayDevice
 import com.hyperairplay.discovery.DeviceCompatibility
+import com.hyperairplay.engine.AirPlayMath
 import com.hyperairplay.engine.EngineState
 import com.hyperairplay.service.AcousticCalibrator
 import com.hyperairplay.service.DiagnosticLogBuffer
@@ -52,6 +53,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
     private var isTrackingAvSync = false
     private var isUpdatingSwitch = false
     private var isAutoCalibrating = false
+    private var lastRenderedDevicesKey: String = ""
 
     // Built-in visual-audio clap/flash sync tester (zero permissions)
     private val clapRunning = AtomicBoolean(false)
@@ -196,6 +198,19 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
             if (!isUpdatingSwitch) {
                 coordinator.setRtspFlushEnabled(isChecked)
             }
+        }
+
+        binding.btnLatencyLow.setOnClickListener {
+            coordinator.setTargetLatencyMs(AirPlayMath.LATENCY_PRESET_LOW_MS)
+            Toast.makeText(this, "已设为低延迟 280ms（下次连接生效）", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnLatencyBalanced.setOnClickListener {
+            coordinator.setTargetLatencyMs(AirPlayMath.LATENCY_PRESET_BALANCED_MS)
+            Toast.makeText(this, "已设为均衡 350ms（推荐，下次连接生效）", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnLatencyStable.setOnClickListener {
+            coordinator.setTargetLatencyMs(AirPlayMath.LATENCY_PRESET_STABLE_MS)
+            Toast.makeText(this, "已设为稳流 500ms（抗弱网，下次连接生效）", Toast.LENGTH_SHORT).show()
         }
 
         binding.btnClapTest.setOnClickListener {
@@ -432,7 +447,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
                 val vol = intent.getIntExtra("volume", 35)
                 val latencyMs = intent.getIntExtra(
                     "latency_ms",
-                    com.hyperairplay.engine.AirPlayMath.DEFAULT_REALTIME_TARGET_LATENCY_MS
+                    coordinator.getTargetLatencyMs()
                 )
                 coordinator.engine.setVolume(vol)
                 coordinator.startTestTone(dev, latencyMs)
@@ -501,7 +516,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
         val protoMs = syncSnap.protocolLatencyMs
         val pipeMs = syncSnap.localPipeLatencyMs
         binding.tvTelemetryLabel.text =
-            "协议 ${protoMs}ms + 本地 ~${pipeMs}ms + 微调 ${sign}${syncSnap.calibrationOffsetMs}ms | RTT ${snap.feedbackRttMs}ms | 重传 ${snap.retransmitCount} (${syncSnap.streamMode})"
+            "协议 ${protoMs}ms + 本地 ~${pipeMs}ms + 微调 ${sign}${syncSnap.calibrationOffsetMs}ms | RTT ${snap.feedbackRttMs}ms | 重传 ${snap.retransmitCount} | 欠载 ${snap.underrunCount} 裁剪 ${snap.overrunTrimCount}"
 
         val targetAvProgress = offsetMsToProgress(syncSnap.calibrationOffsetMs)
         if (!isTrackingAvSync && binding.seekAvSync.progress != targetAvProgress) {
@@ -515,7 +530,25 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
             isUpdatingSwitch = false
         }
 
-        renderDevices(coordinator.getAllDevices(), snap.device?.id)
+        val targetLatMs = coordinator.getTargetLatencyMs()
+        val presetName = when (targetLatMs) {
+            AirPlayMath.LATENCY_PRESET_LOW_MS -> "低延迟 ${targetLatMs}ms"
+            AirPlayMath.LATENCY_PRESET_STABLE_MS -> "稳流 ${targetLatMs}ms"
+            else -> "均衡 ${targetLatMs}ms"
+        }
+        binding.tvLatencyPresetLabel.text = "缓冲策略 (重连生效): $presetName"
+        binding.btnLatencyLow.alpha = if (targetLatMs == AirPlayMath.LATENCY_PRESET_LOW_MS) 1.0f else 0.55f
+        binding.btnLatencyBalanced.alpha = if (targetLatMs == AirPlayMath.LATENCY_PRESET_BALANCED_MS) 1.0f else 0.55f
+        binding.btnLatencyStable.alpha = if (targetLatMs == AirPlayMath.LATENCY_PRESET_STABLE_MS) 1.0f else 0.55f
+
+        val allDevices = coordinator.getAllDevices()
+        val devicesKey = "${snap.device?.id.orEmpty()}|" + allDevices.joinToString(";") {
+            "${it.id}:${it.name}:${it.host}:${it.port}:${it.manufacturer}:${it.model}:${it.compatibility.name}:${it.isCompatible}:${it.incompatibilityReason.orEmpty()}"
+        }
+        if (devicesKey != lastRenderedDevicesKey) {
+            lastRenderedDevicesKey = devicesKey
+            renderDevices(allDevices, snap.device?.id)
+        }
     }
 
     private fun renderDevices(devices: List<AirPlayDevice>, activeDeviceId: String?) {

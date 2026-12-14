@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.hyperairplay.discovery.AirPlayDevice
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -16,6 +17,9 @@ enum class EngineState {
 }
 
 data class EngineSnapshot(
+    val sessionId: Long = 0L,
+    val snapshotSeq: Long = 0L,
+    val isPipeSession: Boolean = false,
     val state: EngineState = EngineState.IDLE,
     val device: AirPlayDevice? = null,
     val streamMode: String = "IDLE",
@@ -24,7 +28,9 @@ data class EngineSnapshot(
     val message: String = "",
     val localPipeLatencyMs: Long = AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS,
     val feedbackRttMs: Int = 0,
-    val retransmitCount: Int = 0
+    val retransmitCount: Int = 0,
+    val underrunCount: Int = 0,
+    val overrunTrimCount: Int = 0
 )
 
 class AirPlayNativeEngine(
@@ -35,12 +41,24 @@ class AirPlayNativeEngine(
     private val throttler = VolumeThrottler(50L)
     private val pendingVolume = AtomicInteger(-1)
     private val lastFlushMs = AtomicLong(0L)
+    private val nextSessionId = AtomicLong(0L)
+    private val lifecycleLock = Any()
+    private val stateLock = Any()
     private val snapshotRef = AtomicReference(EngineSnapshot())
+    private val reclaimExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "HyperAirPlay-Reclaim").apply { isDaemon = true }
+    }
+    @Volatile
+    private var activeSessionId: Long = 0L
+    private var nextSnapshotSeq: Long = 0L
     private var currentDevice: AirPlayDevice? = null
+    private var currentIsPipeSession: Boolean = false
     private var volumeFlushScheduled = false
 
     val snapshot: EngineSnapshot
         get() = snapshotRef.get()
+
+    fun isCurrentSession(sessionId: Long): Boolean = sessionId == activeSessionId
 
     fun getNativeVersion(): String = runCatching { nativeGetVersion() }.getOrElse { "unloaded: ${it.message}" }
 
@@ -66,21 +84,32 @@ class AirPlayNativeEngine(
         pcmFd: Int,
         targetLatencyMs: Int,
         initialVolumePercent: Int
-    ): Boolean {
+    ): Boolean = synchronized(lifecycleLock) {
         val vol = initialVolumePercent.coerceIn(0, 100)
-        currentDevice = device
+        val sid = nextSessionId.incrementAndGet()
+        val isPipe = pcmFd >= 0
         throttler.reset()
-        updateSnapshot(
+        val connectingSnap = synchronized(stateLock) {
+            activeSessionId = sid
+            currentDevice = device
+            currentIsPipeSession = isPipe
+            val seq = ++nextSnapshotSeq
             EngineSnapshot(
+                sessionId = sid,
+                snapshotSeq = seq,
+                isPipeSession = isPipe,
                 state = EngineState.CONNECTING,
                 device = device,
                 streamMode = "REALTIME_96",
                 protocolLatencyMs = targetLatencyMs.toLong(),
                 volumePercent = vol,
                 message = "Connecting to ${device.name}..."
-            )
-        )
-        return nativeStartSession(
+            ).also { snapshotRef.set(it) }
+        }
+        onSnapshotChanged(connectingSnap)
+
+        val started = nativeStartSession(
+            sid,
             device.host,
             device.port,
             device.name,
@@ -90,13 +119,41 @@ class AirPlayNativeEngine(
             targetLatencyMs,
             vol
         )
+        if (!started) {
+            val failedSnap = synchronized(stateLock) {
+                if (activeSessionId != sid) return@synchronized null
+                currentDevice = null
+                currentIsPipeSession = false
+                val seq = ++nextSnapshotSeq
+                EngineSnapshot(
+                    sessionId = sid,
+                    snapshotSeq = seq,
+                    isPipeSession = false,
+                    state = EngineState.ERROR,
+                    device = null,
+                    streamMode = "IDLE",
+                    protocolLatencyMs = 0L,
+                    volumePercent = vol,
+                    message = "Failed to start native AirPlay session"
+                ).also { snapshotRef.set(it) }
+            }
+            if (failedSnap != null) {
+                onSnapshotChanged(failedSnap)
+            }
+        }
+        started
     }
 
     fun setVolume(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
-        val cur = snapshotRef.get()
-        if (cur.volumePercent != clamped) {
-            updateSnapshot(cur.copy(volumePercent = clamped))
+        val updated = synchronized(stateLock) {
+            val cur = snapshotRef.get()
+            if (cur.volumePercent == clamped) return@synchronized null
+            val seq = ++nextSnapshotSeq
+            cur.copy(snapshotSeq = seq, volumePercent = clamped).also { snapshotRef.set(it) }
+        }
+        if (updated != null) {
+            onSnapshotChanged(updated)
         }
         if (throttler.shouldSendNow(clamped)) {
             pendingVolume.set(-1)
@@ -126,76 +183,143 @@ class AirPlayNativeEngine(
         runCatching { nativeFlush(sendRtspFlush) }
     }
 
-    fun stopSession() {
-        pendingVolume.set(-1)
-        lastFlushMs.set(0L)
-        nativeStopSession()
-        currentDevice = null
-        updateSnapshot(EngineSnapshot(state = EngineState.IDLE, message = "Stopped"))
+    fun stopSession() = synchronized(lifecycleLock) {
+        stopSessionInternalLocked()
     }
 
-    // Called from JNI thread
+    /**
+     * Conditional stop for MiLink pipe write failures: only tears down if the
+     * currently active session is still a MiLink PCM pipe session for [deviceId],
+     * preventing a stale broken pipe from killing a newly started Companion TestTone
+     * or another device session.
+     */
+    fun stopPipeSessionIfActive(deviceId: String): Boolean = synchronized(lifecycleLock) {
+        val matches = synchronized(stateLock) {
+            val cur = snapshotRef.get()
+            cur.isPipeSession &&
+                cur.device?.id == deviceId &&
+                (cur.state == EngineState.CONNECTING || cur.state == EngineState.STREAMING)
+        }
+        if (!matches) return@synchronized false
+        stopSessionInternalLocked()
+        true
+    }
+
+    private fun stopSessionInternalLocked() {
+        pendingVolume.set(-1)
+        lastFlushMs.set(0L)
+        val stopSid = nextSessionId.incrementAndGet()
+        synchronized(stateLock) {
+            activeSessionId = stopSid
+            currentDevice = null
+            currentIsPipeSession = false
+        }
+        nativeStopSession()
+        val idleSnap = synchronized(stateLock) {
+            val seq = ++nextSnapshotSeq
+            EngineSnapshot(sessionId = stopSid, snapshotSeq = seq, isPipeSession = false, state = EngineState.IDLE, message = "Stopped")
+                .also { snapshotRef.set(it) }
+        }
+        onSnapshotChanged(idleSnap)
+    }
+
+    // Called from JNI callbackThread
     @Suppress("unused")
     private fun onNativeStateChanged(
+        sessionId: Long,
         stateInt: Int,
         streamMode: String,
         latencyMs: Int,
         errorCode: Int,
         message: String
     ) {
-        val state = when (stateInt) {
-            1 -> EngineState.CONNECTING
-            2 -> EngineState.STREAMING
-            3 -> EngineState.ERROR
-            else -> EngineState.IDLE
+        val next = synchronized(stateLock) {
+            if (sessionId != activeSessionId) return@synchronized null
+            val state = when (stateInt) {
+                1 -> EngineState.CONNECTING
+                2 -> EngineState.STREAMING
+                3 -> EngineState.ERROR
+                else -> EngineState.IDLE
+            }
+            val prev = snapshotRef.get()
+            val dev = if (state == EngineState.IDLE || state == EngineState.ERROR) null else (currentDevice ?: prev.device)
+            if (state == EngineState.IDLE || state == EngineState.ERROR) {
+                currentDevice = null
+                currentIsPipeSession = false
+            }
+            val seq = ++nextSnapshotSeq
+            EngineSnapshot(
+                sessionId = sessionId,
+                snapshotSeq = seq,
+                isPipeSession = if (state == EngineState.IDLE || state == EngineState.ERROR) false else currentIsPipeSession,
+                state = state,
+                device = dev,
+                streamMode = if (state == EngineState.STREAMING || state == EngineState.CONNECTING) streamMode else "IDLE",
+                protocolLatencyMs = if (state == EngineState.STREAMING) latencyMs.toLong() else 0L,
+                volumePercent = prev.volumePercent,
+                message = if (errorCode != 0) "$message (code=$errorCode)" else message,
+                localPipeLatencyMs = if (state == EngineState.STREAMING) prev.localPipeLatencyMs else AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS,
+                feedbackRttMs = if (state == EngineState.STREAMING) prev.feedbackRttMs else 0,
+                retransmitCount = if (state == EngineState.STREAMING) prev.retransmitCount else 0,
+                underrunCount = if (state == EngineState.STREAMING) prev.underrunCount else 0,
+                overrunTrimCount = if (state == EngineState.STREAMING) prev.overrunTrimCount else 0
+            ).also { snapshotRef.set(it) }
         }
-        val prev = snapshotRef.get()
-        val dev = if (state == EngineState.IDLE || state == EngineState.ERROR) null else (currentDevice ?: prev.device)
-        if (state == EngineState.IDLE || state == EngineState.ERROR) {
-            currentDevice = null
+        if (next != null) {
+            onSnapshotChanged(next)
+            if (next.state == EngineState.ERROR || next.state == EngineState.IDLE) {
+                // Reclaim native threads, pipe FD and JNI global ref asynchronously
+                // when a session terminates naturally without waiting for explicit stop.
+                reclaimExecutor.execute {
+                    runCatching { nativeReclaimEndedSession(sessionId) }
+                }
+            }
         }
-        val next = EngineSnapshot(
-            state = state,
-            device = dev,
-            streamMode = if (state == EngineState.STREAMING || state == EngineState.CONNECTING) streamMode else "IDLE",
-            protocolLatencyMs = if (state == EngineState.STREAMING) latencyMs.toLong() else 0L,
-            volumePercent = prev.volumePercent,
-            message = if (errorCode != 0) "$message (code=$errorCode)" else message,
-            localPipeLatencyMs = if (state == EngineState.STREAMING) prev.localPipeLatencyMs else AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS,
-            feedbackRttMs = if (state == EngineState.STREAMING) prev.feedbackRttMs else 0,
-            retransmitCount = if (state == EngineState.STREAMING) prev.retransmitCount else 0
-        )
-        updateSnapshot(next)
     }
 
     @Suppress("unused")
     private fun onNativeTelemetry(
+        sessionId: Long,
         protocolLatencyMs: Int,
         localPipeLatencyMs: Int,
         feedbackRttMs: Int,
-        retransmitCount: Int
+        retransmitCount: Int,
+        underrunCount: Int,
+        overrunTrimCount: Int
     ) {
-        val prev = snapshotRef.get()
-        if (prev.state != EngineState.STREAMING) return
-        val proto = if (protocolLatencyMs > 0) protocolLatencyMs.toLong() else prev.protocolLatencyMs
-        val local = localPipeLatencyMs.coerceAtLeast(0).toLong()
-        val rtt = feedbackRttMs.coerceAtLeast(0)
-        val retx = retransmitCount.coerceAtLeast(0)
-        if (prev.protocolLatencyMs == proto &&
-            prev.localPipeLatencyMs == local &&
-            prev.feedbackRttMs == rtt &&
-            prev.retransmitCount == retx
-        ) {
-            return
-        }
-        updateSnapshot(
+        val next = synchronized(stateLock) {
+            if (sessionId != activeSessionId) return@synchronized null
+            val prev = snapshotRef.get()
+            if (prev.state != EngineState.STREAMING) return@synchronized null
+            val proto = if (protocolLatencyMs > 0) protocolLatencyMs.toLong() else prev.protocolLatencyMs
+            val local = localPipeLatencyMs.coerceAtLeast(0).toLong()
+            val rtt = feedbackRttMs.coerceAtLeast(0)
+            val retx = retransmitCount.coerceAtLeast(0)
+            val under = underrunCount.coerceAtLeast(0)
+            val trim = overrunTrimCount.coerceAtLeast(0)
+            if (prev.protocolLatencyMs == proto &&
+                prev.localPipeLatencyMs == local &&
+                prev.feedbackRttMs == rtt &&
+                prev.retransmitCount == retx &&
+                prev.underrunCount == under &&
+                prev.overrunTrimCount == trim
+            ) {
+                return@synchronized null
+            }
+            val seq = ++nextSnapshotSeq
             prev.copy(
+                snapshotSeq = seq,
                 protocolLatencyMs = proto,
                 localPipeLatencyMs = local,
                 feedbackRttMs = rtt,
-                retransmitCount = retx
-            )
-        )
+                retransmitCount = retx,
+                underrunCount = under,
+                overrunTrimCount = trim
+            ).also { snapshotRef.set(it) }
+        }
+        if (next != null) {
+            onSnapshotChanged(next)
+        }
     }
 
     @Suppress("unused")
@@ -203,13 +327,9 @@ class AirPlayNativeEngine(
         onLog(line)
     }
 
-    private fun updateSnapshot(next: EngineSnapshot) {
-        snapshotRef.set(next)
-        onSnapshotChanged(next)
-    }
-
     private external fun nativeGetVersion(): String
     private external fun nativeStartSession(
+        sessionId: Long,
         host: String,
         port: Int,
         name: String,
@@ -221,6 +341,7 @@ class AirPlayNativeEngine(
     ): Boolean
     private external fun nativeSetVolume(percent: Int)
     private external fun nativeFlush(sendRtspFlush: Boolean)
+    private external fun nativeReclaimEndedSession(sessionId: Long)
     private external fun nativeStopSession()
 
     companion object {

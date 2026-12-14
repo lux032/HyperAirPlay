@@ -6,7 +6,10 @@ object AirPlayMath {
     const val MAX_AUDIBLE_DB = 0.0
     const val DEFAULT_LOCAL_PIPE_LATENCY_MS = 24L
     const val DEFAULT_REALTIME_SUBMIX_MS = 23L
-    const val DEFAULT_REALTIME_TARGET_LATENCY_MS = 280
+    const val LATENCY_PRESET_LOW_MS = 280
+    const val LATENCY_PRESET_BALANCED_MS = 350
+    const val LATENCY_PRESET_STABLE_MS = 500
+    const val DEFAULT_REALTIME_TARGET_LATENCY_MS = LATENCY_PRESET_BALANCED_MS
 
     fun percentToAirPlayDb(percent: Int): Double {
         val clamped = percent.coerceIn(0, 100)

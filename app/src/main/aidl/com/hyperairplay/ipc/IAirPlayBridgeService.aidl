@@ -17,4 +17,5 @@ interface IAirPlayBridgeService {
     int getVolume(String deviceId);
     String getActiveDeviceId();
     void reportMiLinkHookActive(boolean active, String detail);
+    void stopPipeSessionIfActive(String deviceId);
 }

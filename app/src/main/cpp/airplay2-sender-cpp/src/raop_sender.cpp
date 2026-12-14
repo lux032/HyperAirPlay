@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -87,6 +88,7 @@ struct RaopAp2State {
     // AP2 audio cipher: a single 32-byte shared key (derived from the
     // pairing) + a monotonically increasing 64-bit nonce counter.
     Bytes audioKey;
+    airplay::ChaCha20Poly1305AudioCipher audioCipher;
     uint64_t audioNonce = 0;
     bool encryptAudio = false;
 
@@ -103,9 +105,16 @@ constexpr int      kChannels        = 2;
 constexpr int      kPayloadBytes    = kFramesPerPacket * kChannels * 2;
 constexpr int      kBacklogSize     = 1024;         // power of two
 constexpr int      kPacerMs         = 8;            // ~ 1 packet/tick
-constexpr int      kMaxPacketsPerTick = 16;         // GUI-stall catch-up cap
+constexpr int      kMaxPacketsPerTick = 6;          // smooth catch-up cap (avoids Wi-Fi TX bursts)
+constexpr size_t   kPrimeTargetFrames = size_t(kFramesPerPacket) * 3;  // ~24ms initial cushion
+constexpr int      kMaxPrimePackets   = 8;                             // ~64ms max priming wait
+constexpr size_t   kSilentKeepFrames  = size_t(kFramesPerPacket) * 3;  // ~24ms cushion during silence
+constexpr size_t   kTrimTriggerFrames = size_t(kFramesPerPacket) * 14; // ~112ms hard overflow cap
+constexpr size_t   kTrimTargetFrames  = size_t(kFramesPerPacket) * 5;  // ~40ms steady target after trim
+constexpr size_t   kCrossfadeFrames   = 64;                            // ~1.45ms click-free ramp/crossfade
 constexpr int      kHandshakeTimeoutMs = 10000;
-constexpr int      kPinWaitTimeoutMs  = 180000;     // 3 min, read a code off the TV
+constexpr int      kFlushTimeoutMs     = 3000;      // mid-stream FLUSH 200 OK watchdog
+constexpr int      kPinWaitTimeoutMs   = 180000;    // 3 min, read a code off the TV
 constexpr int      kFeedbackIntervalMs = 25000;     // pyatv KEEP_ALIVE_INTERVAL
 // Cap the resampler's staging buffer (frames). ~0.2 s at 48 kHz, the
 // engine ring itself is the deep buffer; this is just working set.
@@ -328,6 +337,7 @@ RaopSender::RaopSender(RaopIo& io, RaopEvents events, RaopLogSink log)
     pinTimeout_.interval    = std::chrono::milliseconds(kPinWaitTimeoutMs);
     feedbackTimer_.interval = std::chrono::milliseconds(kFeedbackIntervalMs);
     feedbackTimer_.repeating = true;
+    flushTimeout_.interval  = std::chrono::milliseconds(kFlushTimeoutMs);
 }
 
 RaopSender::~RaopSender() {
@@ -401,6 +411,7 @@ void RaopSender::stopTimers_() {
     disarm_(timeout_);
     disarm_(pinTimeout_);
     disarm_(feedbackTimer_);
+    disarm_(flushTimeout_);
 }
 
 void RaopSender::tick() {
@@ -412,8 +423,9 @@ void RaopSender::tick() {
     };
     if (due(timeout_))       onHandshakeTimeout_();
     if (due(pinTimeout_))    onPinTimeout_();
+    if (due(flushTimeout_))  onFlushTimeout_();
     if (due(feedbackTimer_)) onFeedbackTimer_();
-    if (due(syncTimer_))     sendSyncPacket_(false);
+    if (due(syncTimer_) && !awaitingMidStreamFlush_) sendSyncPacket_(false);
     if (pendingStepUpLatency_ > 0 && state_ == State::Streaming && pendingMethods_.empty()) {
         applyLatencyStepUp_(pendingStepUpLatency_);
     }
@@ -424,7 +436,7 @@ void RaopSender::tick() {
 
 std::optional<RaopSender::Clock::time_point> RaopSender::nextDeadline() const {
     std::optional<Clock::time_point> best;
-    for (const Timer_* t : {&pacer_, &syncTimer_, &timeout_, &pinTimeout_, &feedbackTimer_}) {
+    for (const Timer_* t : {&pacer_, &syncTimer_, &timeout_, &pinTimeout_, &feedbackTimer_, &flushTimeout_}) {
         if (!t->active) continue;
         if (!best || t->due < *best) best = t->due;
     }
@@ -451,6 +463,12 @@ void RaopSender::onPinTimeout_() {
     waitingForPin_ = false;
     fail_(raopFormat("No PIN was entered. Switch {} on and make sure its screen "
                      "shows the AirPlay code, then try again.", name_));
+}
+
+void RaopSender::onFlushTimeout_() {
+    if (state_ != State::Streaming || !awaitingMidStreamFlush_) return;
+    awaitingMidStreamFlush_ = false;
+    fail_("Mid-stream FLUSH timed out waiting for receiver reply");
 }
 
 void RaopSender::onFeedbackTimer_() {
@@ -518,6 +536,8 @@ void RaopSender::start(const std::string& host, uint16_t port, const std::string
     diagTimingRx_ = 0;
     diagControlRx_ = 0;
     retransmitReqCount_ = 0;
+    underrunCount_ = 0;
+    overrunTrimCount_ = 0;
     feedbackRttMs_ = 0;
     pendingFeedbackTimes_.clear();
     recentRetxTimes_.clear();
@@ -525,14 +545,24 @@ void RaopSender::start(const std::string& host, uint16_t port, const std::string
     pendingStepUpLatency_ = 0;
     pendingSyncAfterFlush_ = false;
     awaitingMidStreamFlush_ = false;
+    pendingFlushCseq_ = -1;
+    lastError_.clear();
     consecutiveSilentPkts_ = 0;
     diagPeakAbs_ = 0;
     diagNonZeroPkts_ = 0;
     firstAudio_ = true;
     srcPhase_ = 0.0;
     inBuf_.clear();
-    silentStash_.clear();
     inReadFrames_ = 0;
+    ringFillEmaFrames_ = 0.0;
+    ringFillEmaInit_ = false;
+    driftMode_ = 0;
+    priming_ = false;
+    primingPkts_ = 0;
+    fadeInRemaining_ = 0;
+    lastOutL_ = 0;
+    lastOutR_ = 0;
+    xfadeTail_.clear();
     backlogSeq_.assign(kBacklogSize, -1);
     pendingVolumeDb_ = kNoVolume;   // never carry volume between devices
 
@@ -609,6 +639,7 @@ void RaopSender::releaseSockets_() {
 
 void RaopSender::fail_(const std::string& why) {
     warn_("Cast: RAOP error, {}", why);
+    lastError_ = why;
     const bool wasStarting = state_ != State::Streaming;
     state_ = State::Idle;
     stopTimers_();
@@ -938,7 +969,7 @@ void RaopSender::onRtspReadyRead_(std::span<const uint8_t> bytes) {
     } else {
         // AP2 encrypted control channel (#90), decrypt whole frames
         // [2-byte LE len][cipher][16-byte tag] into the plaintext rxBuf_.
-        if (!bytes.empty())   // #150 diag, does the receiver reply at all?
+        if (!bytes.empty() && state_ != State::Streaming)   // only verbose-log during handshake
             info_("Cast: AirPlay 2 control rx +{} enc byte(s)", bytes.size());
         rtspEncBuf_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         while (rtspEncBuf_.size() >= 2) {
@@ -1107,6 +1138,13 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
         // (500), that is NON-fatal: the FLUSH timeline anchor + the sync
         // packets drive playback. Only a handshake-phase (pre-Streaming)
         // failure aborts the session.
+        if (state_ == State::Streaming && method == "FLUSH" && awaitingMidStreamFlush_) {
+            awaitingMidStreamFlush_ = false;
+            pendingFlushCseq_ = -1;
+            disarm_(flushTimeout_);
+            fail_(raopFormat("Device refused mid-stream FLUSH ({})", code));
+            return;
+        }
         if (state_ == State::Streaming && (method == "RECORD" || method == "FLUSH")) {
             info_("Cast: RAOP {} not accepted ({}), non-fatal (AP2 realtime)", method, code);
             return;
@@ -1174,12 +1212,42 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
             pairStage_ = PairStage::Done;
             startStreaming_();
         } else if (state_ == State::Streaming && awaitingMidStreamFlush_) {
+            // Require exact 200 OK and matching CSeq before resuming RTP.
+            const std::string cseqStr = headerValue(headers, "cseq");
+            const int expectedCseq = pendingFlushCseq_;
+            bool cseqOk = false;
+            if (!cseqStr.empty() && expectedCseq >= 0) {
+                bool parsedOk = false;
+                const int rxCseq = toInt(cseqStr, parsedOk);
+                cseqOk = parsedOk && (rxCseq == expectedCseq);
+            }
+            if (code != 200 || !cseqOk) {
+                awaitingMidStreamFlush_ = false;
+                pendingFlushCseq_ = -1;
+                disarm_(flushTimeout_);
+                fail_(raopFormat("Unexpected mid-stream FLUSH reply (code={}, cseq='{}', expected={})",
+                                 code, cseqStr, expectedCseq));
+                return;
+            }
             // Resume RTP only AFTER FLUSH 200 OK (Sonos Five mutes if RTP or 0x90 SYNC arrives pre-200).
             awaitingMidStreamFlush_ = false;
+            pendingFlushCseq_ = -1;
+            disarm_(flushTimeout_);
             pendingSyncAfterFlush_ = false;
             startTs_ = ntp2ts(ntpNow_(), kRaopRate);
             clockStart_ = now_();
-            drainRingToFrames_(kFramesPerPacket);
+            drainRingToFrames_(kPrimeTargetFrames);
+            inBuf_.clear();
+            inReadFrames_ = 0;
+            srcPhase_ = 0.0;
+            driftMode_ = 0;
+            ringFillEmaInit_ = false;
+            priming_ = true;
+            primingPkts_ = 0;
+            fadeInRemaining_ = kCrossfadeFrames;
+            lastOutL_ = 0;
+            lastOutR_ = 0;
+            xfadeTail_.clear();
             sendSyncPacket_(false);
             pacer_.active = true;
             pacer_.due = clockStart_;
@@ -1250,11 +1318,26 @@ void RaopSender::startStreaming_() {
     pendingSyncAfterFlush_ = false;
     awaitingMidStreamFlush_ = false;
     consecutiveSilentPkts_ = 0;
-    silentStash_.clear();
+    inBuf_.clear();
+    inReadFrames_ = 0;
+    srcPhase_ = 0.0;
+    driftMode_ = 0;
+    ringFillEmaInit_ = false;
+    priming_ = true;
+    primingPkts_ = 0;
+    fadeInRemaining_ = kCrossfadeFrames;
+    lastOutL_ = 0;
+    lastOutR_ = 0;
+    xfadeTail_.clear();
+    inBuf_.reserve(kInBufMaxFrames * kChannels);
+    xfadeTail_.reserve(kCrossfadeFrames * kChannels);
+    for (auto& b : backlog_) {
+        b.reserve(12 + kPayloadBytes + 32);
+    }
     clockStart_ = now_();
-    // Consumer-side SPSC drain: discard any pre-handshake PCM backlog down to
-    // 1 chunk (352 frames = 8ms priming) before arming the RTP pacer.
-    drainRingToFrames_(kFramesPerPacket);
+    // Consumer-side SPSC drain: discard excess pre-handshake PCM backlog down to
+    // our 24ms priming target before arming the RTP pacer.
+    drainRingToFrames_(kPrimeTargetFrames);
     if (!airplay2_) {
         sendSyncPacket_(true);   // first sync carries the marker bit
     } else {
@@ -1986,13 +2069,17 @@ void RaopSender::sendAp2SetupStream_() {
     // Clamp the copy, not sharedSecret_ (the HKDF keys are already derived).
     ap2_->audioKey = ap2_->sharedSecret;
     if (ap2_->audioKey.size() > 32) ap2_->audioKey.resize(32);  // first 32 B
+    if (!ap2_->audioCipher.setKey(ap2_->audioKey.data(), ap2_->audioKey.size())) {
+        fail_("Invalid AirPlay 2 audio encryption key length");
+        return;
+    }
     ap2_->audioNonce = 0;
     ap2_->encryptAudio = true;
 
     Dict stream;
     // #90, the realtime stream (type 0x60) is HARDCODED to ALAC on the
     // receiver (shairport-sync rtsp.c: type 96 -> ast_apple_lossless, ct is
-    // ignored). We therefore ALAC-encode each packet (see encodeAlacFrame_).
+    // ignored). We therefore ALAC-encode each packet (see encodeAlacFrameInto_).
     stream.emplace_back("audioFormat", Value::integer(0x40000));  // ALAC/44100/16/2
     stream.emplace_back("audioMode", Value::str("default"));
     stream.emplace_back("controlPort", Value::integer(localControlPort_));
@@ -2120,22 +2207,57 @@ std::string RaopSender::encryptAudioPayload_(const std::string& rtpHeader,
 
 bool RaopSender::flushStream(bool sendRtspFlush) {
     if (state_ != State::Streaming) return false;
-    // Consumer-side SPSC-safe drain of queued local audio.
+    if (!sendRtspFlush) {
+        // Without RTSP FLUSH, only trim if excess backlog exceeds priming cushion + 1 chunk,
+        // capturing a crossfade tail so we never hard-splice live audio.
+        const size_t totalAvail = (ring_ ? ring_->availableRead() : 0) + inBuf_.size();
+        const size_t availFrames = totalAvail / kChannels;
+        if (availFrames <= kPrimeTargetFrames + kFramesPerPacket) {
+            return true;
+        }
+        xfadeTail_.resize(kCrossfadeFrames * kChannels);
+        size_t gotTail = 0;
+        if (!inBuf_.empty()) {
+            const size_t fromIn = std::min(kCrossfadeFrames, inBuf_.size() / kChannels);
+            std::memcpy(xfadeTail_.data(), inBuf_.data(), fromIn * kChannels * sizeof(int16_t));
+            gotTail = fromIn;
+            inBuf_.clear();
+            inReadFrames_ = 0;
+            srcPhase_ = 0.0;
+        }
+        if (gotTail < kCrossfadeFrames && ring_) {
+            const size_t need = kCrossfadeFrames - gotTail;
+            const size_t take = std::min(need, ring_->availableRead() / kChannels);
+            if (take > 0) {
+                ring_->tryPop(std::span<int16_t>(xfadeTail_.data() + gotTail * kChannels, take * kChannels));
+                gotTail += take;
+            }
+        }
+        xfadeTail_.resize(gotTail * kChannels);
+        const size_t dropped = drainRingToFrames_(kPrimeTargetFrames);
+        driftMode_ = 0;
+        ringFillEmaFrames_ = ring_ ? double(ring_->availableRead() / kChannels) : 0.0;
+        ringFillEmaInit_ = true;
+        info_("Cast: Stream local backlog crossfade-trimmed (dropped {} frames, RTSP FLUSH off)", dropped);
+        return true;
+    }
+    // Check protocol readiness BEFORE discarding local buffers so a skipped
+    // mid-stream RTSP FLUSH (e.g. volume SET_PARAMETER in flight) never causes
+    // an unnecessary local silence gap.
+    if (!airplay2_ || !pendingMethods_.empty() || awaitingMidStreamFlush_) {
+        info_("Cast: Mid-stream RTSP FLUSH skipped (airplay2={}, pending={}, awaiting={})",
+              airplay2_ ? 1 : 0, pendingMethods_.size(), awaitingMidStreamFlush_ ? 1 : 0);
+        return false;
+    }
+    // Consumer-side SPSC-safe drain of queued local audio before RTSP FLUSH.
     const size_t dropped = drainRingToFrames_(0);
     inBuf_.clear();
     inReadFrames_ = 0;
     srcPhase_ = 0.0;
-    silentStash_.clear();
+    driftMode_ = 0;
+    ringFillEmaInit_ = false;
+    xfadeTail_.clear();
     consecutiveSilentPkts_ = 0;
-    if (!sendRtspFlush) {
-        info_("Cast: Stream local buffers drained (dropped {} frames, RTSP FLUSH off)", dropped);
-        return true;
-    }
-    if (!airplay2_ || !pendingMethods_.empty()) {
-        info_("Cast: Local buffers drained (dropped {} frames); RTSP FLUSH skipped (airplay2={}, pending={})",
-              dropped, airplay2_ ? 1 : 0, pendingMethods_.size());
-        return true;
-    }
     // Re-anchor timeline while keeping rtptime strictly monotonic.
     // Pause RTP pacer until FLUSH 200 OK returns (Sonos Five requires FLUSH->200->RTP).
     rtpBaseFrames_ += framesSent_;
@@ -2143,7 +2265,9 @@ bool RaopSender::flushStream(bool sendRtspFlush) {
     firstAudio_ = true;
     pendingSyncAfterFlush_ = false;
     awaitingMidStreamFlush_ = true;
+    pendingFlushCseq_ = cseq_;
     pacer_.active = false;
+    arm_(flushTimeout_);
     backlogSeq_.assign(kBacklogSize, -1);
 
     const std::string rtpInfo = "seq=" + std::to_string(seq_)
@@ -2159,7 +2283,7 @@ bool RaopSender::flushStream(bool sendRtspFlush) {
 
 void RaopSender::applyLatencyStepUp_(uint32_t newLatencyFrames) {
     pendingStepUpLatency_ = 0;
-    if (state_ != State::Streaming || newLatencyFrames <= latency_) return;
+    if (state_ != State::Streaming || newLatencyFrames <= latency_ || awaitingMidStreamFlush_) return;
     const uint32_t oldMs = uint32_t((uint64_t(latency_) * 1000ULL) / kRaopRate);
     const uint32_t newMs = uint32_t((uint64_t(newLatencyFrames) * 1000ULL) / kRaopRate);
     warn_("Cast: Adaptive latency step-up {}ms -> {}ms (retransmits={})",
@@ -2175,7 +2299,9 @@ void RaopSender::applyLatencyStepUp_(uint32_t newLatencyFrames) {
             + ";rtptime=" + std::to_string(rtptime32_());
         pendingSyncAfterFlush_ = false;
         awaitingMidStreamFlush_ = true;
+        pendingFlushCseq_ = cseq_;
         pacer_.active = false;
+        arm_(flushTimeout_);
         sendRequest_("FLUSH", rtspUri_(), {}, {}, {
             {"Range", "npt=0-"},
             {"Session", rtspSession_.empty() ? std::string("0") : rtspSession_},
@@ -2198,8 +2324,9 @@ void RaopSender::onPacerTick_() {
     const uint64_t elapsedNs = elapsedNsRaw > 0 ? uint64_t(elapsedNsRaw) : 0ULL;
     const uint64_t target = (elapsedNs * kRaopRate) / 1000000000ULL;
     int sentThisTick = 0;
-    while (framesSent_ <= target && sentThisTick < kMaxPacketsPerTick) {
+    while (state_ == State::Streaming && framesSent_ <= target && sentThisTick < kMaxPacketsPerTick) {
         sendAudioPacket_();
+        if (state_ != State::Streaming) return;
         ++sentThisTick;
     }
     const uint64_t nextNs = (framesSent_ * 1000000000ULL + kRaopRate - 1ULL) / kRaopRate;
@@ -2211,43 +2338,34 @@ void RaopSender::onPacerTick_() {
     }
 }
 
-// #90, encode one frame of interleaved s16 stereo PCM as an UNCOMPRESSED ALAC
-// frame, which is what a modern Apple TV's realtime path (hardcoded ALAC,
-// frameLength 352 / 16-bit / 2ch) decodes. The ALAC bitstream is read MSB-first
-// by the receiver (shairport-sync alac.c). Per-frame element layout:
-//   3b channel tag = 1 (stereo CPE) . 4b unused=0 . 12b unknown=0 .
-//   1b hasSize=0 (use cookie's default 352) . 2b wastedBytes=0 .
-//   1b isNotCompressed=1 . then nFrames x {L16,R16} samples MSB-first .
-//   3b end tag = 7 . zero-pad to a byte boundary.
-std::string RaopSender::encodeAlacFrame_(const int16_t* frames, int nFrames) {
-    std::string out;
-    out.reserve(size_t(nFrames) * kChannels * 2 + 8);
-    uint8_t cur = 0;
-    int filled = 0;   // bits currently in `cur` (0..7)
-    auto put = [&](uint32_t value, int bits) {
-        for (int i = bits - 1; i >= 0; --i) {
-            cur = uint8_t((cur << 1) | ((value >> i) & 1u));
-            if (++filled == 8) { out += char(cur); cur = 0; filled = 0; }
-        }
-    };
-    put(1, 3);    // stereo channel-pair element
-    put(0, 4);    // unused
-    put(0, 12);   // unknown
-    put(0, 1);    // hasSize = 0 -> default frame length (352) from the cookie
-    put(0, 2);    // wastedBytes = 0
-    put(1, 1);    // isNotCompressed = 1 (uncompressed escape)
-    for (int i = 0; i < nFrames * kChannels; ++i)
-        put(uint16_t(frames[i]), 16);   // 16-bit sample, MSB-first
-    put(7, 3);    // END element tag
-    if (filled > 0) { cur = uint8_t(cur << (8 - filled)); out += char(cur); }
-    return out;
+// #90, fast byte-aligned encoder for an UNCOMPRESSED ALAC frame (352 frames,
+// 16-bit stereo). Bit-exact with the 23-bit header (tag=1, unused=0,
+// unknown=0, hasSize=0, wasted=0, isNotCompressed=1) + MSB-first PCM samples +
+// 3-bit END tag (7) + 6-bit zero pad. Writes 2 + nFrames*4 + 2 bytes.
+size_t RaopSender::encodeAlacFrameInto_(const int16_t* frames, int nFrames, uint8_t* outBuf) {
+    uint8_t* p = outBuf;
+    *p++ = 0x20u;   // 001 (tag=1) | 0000 (unused) | 0 (unknown[11])
+    *p++ = 0x00u;   // unknown[10..3]
+    uint8_t rem7 = 0x01u;   // unknown[2..0]=000, hasSize=0, wasted=00, isNotCompressed=1
+    const int nSamples = nFrames * kChannels;
+    for (int i = 0; i < nSamples; ++i) {
+        const uint16_t u = static_cast<uint16_t>(frames[i]);
+        *p++ = static_cast<uint8_t>((rem7 << 1) | (u >> 15));
+        *p++ = static_cast<uint8_t>((u >> 7) & 0xFFu);
+        rem7 = static_cast<uint8_t>(u & 0x7Fu);
+    }
+    *p++ = static_cast<uint8_t>((rem7 << 1) | 1u);   // last 7 sample bits + END tag MSB
+    *p++ = 0xC0u;                                     // END tag bits [1..0]=11 + 6 zero pad bits
+    return size_t(p - outBuf);
 }
 
 void RaopSender::sendAudioPacket_() {
     int16_t frames[kFramesPerPacket * kChannels];
     const size_t pulled = fillFrames_(frames, kFramesPerPacket);
+    // Inspect every L & R sample (704 int16s, <0.2us) so pure right-channel
+    // audio is never misclassified as digital silence.
     int32_t pktPeak = 0;
-    for (int i = 0; i < kFramesPerPacket * kChannels; i += 8) {
+    for (int i = 0; i < kFramesPerPacket * kChannels; ++i) {
         const int32_t a = frames[i] < 0 ? -int32_t(frames[i]) : int32_t(frames[i]);
         if (a > pktPeak) pktPeak = a;
     }
@@ -2257,10 +2375,10 @@ void RaopSender::sendAudioPacket_() {
         consecutiveSilentPkts_ = 0;
     } else {
         ++consecutiveSilentPkts_;
-        // After >150ms (19 * 7.98ms) of exact digital silence, keep the ring
-        // drained to 0 silent chunks (preserving any incoming non-zero chunk)
-        // so new video audio enters the very next 8ms RTP packet.
-        if (consecutiveSilentPkts_ >= 19) {
+        // After >200ms (25 * 7.98ms) of exact digital silence, trim only excess
+        // silent chunks while preserving a 24ms jitter cushion so returning audio
+        // never underruns on the attack transient.
+        if (consecutiveSilentPkts_ >= 25) {
             drainSilentRing_();
         }
     }
@@ -2270,48 +2388,59 @@ void RaopSender::sendAudioPacket_() {
     }
     ++diagAudioPkts_;
     if (diagAudioPkts_ == 1 || (diagAudioPkts_ % 1250 == 0)) {
-        info_("Cast: RTP tx pkts={} nonZero={} peak={} pulled={} seq={} rtptime={} timingRx={} ctrlRx={} retx={} rtt={}ms",
-              diagAudioPkts_, diagNonZeroPkts_, diagPeakAbs_, pulled, seq_, rtptime32_(),
+        const size_t ringF = ring_ ? (ring_->availableRead() / kChannels) : 0;
+        info_("Cast: RTP tx pkts={} nonZero={} peak={} pulled={} ringF={} drift={} underrun={} trim={} seq={} rtptime={} timingRx={} ctrlRx={} retx={} rtt={}ms",
+              diagAudioPkts_, diagNonZeroPkts_, diagPeakAbs_, pulled, ringF, driftMode_,
+              underrunCount_, overrunTrimCount_, seq_, rtptime32_(),
               diagTimingRx_, diagControlRx_, retransmitReqCount_, feedbackRttMs_);
         diagPeakAbs_ = 0;
     }
 
-    // 12-byte RTP header (big-endian, shared by AP1 + AP2).
-    std::string header;
-    header.reserve(12);
-    b8(header, 0x80);
-    b8(header, firstAudio_ ? 0xE0 : 0x60);   // marker on the first packet
-    be16(header, seq_);
-    be32(header, rtptime32_());
-    be32(header, sessionId_);                 // SSRC = session id (pyatv)
+    // Build entire RTP packet into a stack buffer (zero per-packet heap allocs).
+    // Max size: 12 (RTP header) + 1412 (ALAC) + 16 (Poly1305 tag) + 8 (nonce) = 1448 bytes.
+    uint8_t pktBuf[12 + kPayloadBytes + 32];
+    const uint32_t rtpTs = rtptime32_();
+    pktBuf[0]  = 0x80u;
+    pktBuf[1]  = firstAudio_ ? 0xE0u : 0x60u;
+    pktBuf[2]  = uint8_t(seq_ >> 8);
+    pktBuf[3]  = uint8_t(seq_ & 0xFFu);
+    pktBuf[4]  = uint8_t(rtpTs >> 24);
+    pktBuf[5]  = uint8_t((rtpTs >> 16) & 0xFFu);
+    pktBuf[6]  = uint8_t((rtpTs >> 8) & 0xFFu);
+    pktBuf[7]  = uint8_t(rtpTs & 0xFFu);
+    pktBuf[8]  = uint8_t(sessionId_ >> 24);
+    pktBuf[9]  = uint8_t((sessionId_ >> 16) & 0xFFu);
+    pktBuf[10] = uint8_t((sessionId_ >> 8) & 0xFFu);
+    pktBuf[11] = uint8_t(sessionId_ & 0xFFu);
 
-    // Payload:
-    //  * AP2 realtime (type 0x60) is HARDCODED ALAC on the receiver -> send an
-    //    uncompressed-ALAC frame (#90).
-    //  * AP1 RAOP announces L16 (RFC 3551) -> BIG-endian s16 raw PCM.
-    std::string payload;
+    size_t pktLen = 12;
     if (ap2_ && ap2_->encryptAudio) {
-        payload = encodeAlacFrame_(frames, kFramesPerPacket);
+        uint8_t alacBuf[kPayloadBytes + 8];
+        const size_t alacLen = encodeAlacFrameInto_(frames, kFramesPerPacket, alacBuf);
+        if (12 + alacLen + 24 > sizeof(pktBuf)
+            || !ap2_->audioCipher.encryptPacket(ap2_->audioNonce, pktBuf + 4, 8,
+                                                alacBuf, alacLen, pktBuf + 12)) {
+            fail_("AirPlay 2 audio packet encryption failed");
+            return;
+        }
+        ++ap2_->audioNonce;
+        pktLen = 12 + alacLen + 24;
     } else {
-        payload.reserve(kPayloadBytes);
+        uint8_t* dst = pktBuf + 12;
         for (int i = 0; i < kFramesPerPacket * kChannels; ++i) {
             const uint16_t s = uint16_t(frames[i]);
-            payload += char(s >> 8);
-            payload += char(s & 0xFF);
+            *dst++ = uint8_t(s >> 8);
+            *dst++ = uint8_t(s & 0xFFu);
         }
+        pktLen = 12 + kPayloadBytes;
     }
 
-    // v0.66.x Phase 3, AP2 receivers get the payload ChaCha20-Poly1305
-    // encrypted (AAD = header[4..12], trailing 8-byte nonce). AP1 = identity.
-    const std::string wirePayload = encryptAudioPayload_(header, payload);
-
-    std::string pkt = header;
-    pkt += wirePayload;
-    io_.udpSend(RaopUdp::Audio, RaopEndpoint{hostIp_, serverPort_}, spanOf(pkt));
+    io_.udpSend(RaopUdp::Audio, RaopEndpoint{hostIp_, serverPort_},
+                std::span<const uint8_t>(pktBuf, pktLen));
 
     // Retransmit backlog (the receiver asks by seq via type 0x55).
     const int slot = seq_ & (kBacklogSize - 1);
-    backlog_[slot] = pkt;
+    backlog_[slot].assign(reinterpret_cast<const char*>(pktBuf), pktLen);
     backlogSeq_[slot] = seq_;
 
     firstAudio_ = false;
@@ -2336,19 +2465,112 @@ size_t RaopSender::drainRingToFrames_(size_t keepFrames) {
 }
 
 void RaopSender::drainSilentRing_() {
-    if (!ring_ || !silentStash_.empty()) return;
+    if (!ring_ || !inBuf_.empty()) return;
+    // Keep at least kSilentKeepFrames (~24ms) buffered so an incoming audio
+    // attack never starves the next 8ms RTP packet while waiting for the next
+    // 20-23ms r_submix HAL burst.
     constexpr size_t kChunkSamples = size_t(kFramesPerPacket) * kChannels;
+    constexpr size_t kTrimAtSamples = (kSilentKeepFrames + size_t(kFramesPerPacket)) * kChannels;
     int16_t chunk[kChunkSamples];
-    while (ring_->availableRead() >= kChunkSamples) {
+    while (ring_->availableRead() >= kTrimAtSamples) {
         if (!ring_->tryPop(std::span<int16_t>(chunk, kChunkSamples))) break;
         bool nonZero = false;
         for (size_t i = 0; i < kChunkSamples; ++i) {
             if (chunk[i] != 0) { nonZero = true; break; }
         }
         if (nonZero) {
-            silentStash_.assign(chunk, chunk + kChunkSamples);
+            inBuf_.assign(chunk, chunk + kChunkSamples);
+            srcPhase_ = 0.0;
             break;
         }
+    }
+}
+
+void RaopSender::applyCrossfadeAndRamps_(int16_t* dst, size_t frames, bool underrunOccurred, size_t validFrames) {
+    // 1. If a hard overflow trim saved a pre-trim tail, overlap-add crossfade
+    //    over kCrossfadeFrames (~1.45ms) to eliminate splice clicks.
+    if (!xfadeTail_.empty() && validFrames > 0) {
+        const size_t tailFrames = xfadeTail_.size() / kChannels;
+        const size_t n = std::min(tailFrames, validFrames);
+        for (size_t i = 0; i < n; ++i) {
+            const float w = float(i + 1) / float(n + 1);
+            const float inv = 1.0f - w;
+            dst[i * 2 + 0] = int16_t(std::lround(xfadeTail_[i * 2 + 0] * inv + dst[i * 2 + 0] * w));
+            dst[i * 2 + 1] = int16_t(std::lround(xfadeTail_[i * 2 + 1] * inv + dst[i * 2 + 1] * w));
+        }
+        xfadeTail_.clear();
+    }
+
+    // 2. Click-free cross-packet fade-in when resuming audio after an underrun,
+    //    abrupt silence, or FLUSH. Scans both L & R channels to anchor the ramp
+    //    at the true first non-zero frame and carries remaining progress across
+    //    packet boundaries if an attack starts near the end of a packet.
+    if (fadeInRemaining_ > 0 && validFrames > 0) {
+        size_t startFrame = 0;
+        bool readyToRamp = (fadeInRemaining_ < kCrossfadeFrames);
+        if (!readyToRamp) {
+            for (size_t f = 0; f < validFrames; ++f) {
+                if (dst[f * 2 + 0] != 0 || dst[f * 2 + 1] != 0) {
+                    startFrame = f;
+                    readyToRamp = true;
+                    break;
+                }
+            }
+        }
+        if (readyToRamp) {
+            const size_t n = std::min(validFrames - startFrame, fadeInRemaining_);
+            const size_t doneBefore = kCrossfadeFrames - fadeInRemaining_;
+            for (size_t i = 0; i < n; ++i) {
+                const float g = float(doneBefore + i) / float(kCrossfadeFrames);
+                const size_t f = startFrame + i;
+                dst[f * 2 + 0] = int16_t(std::lround(dst[f * 2 + 0] * g));
+                dst[f * 2 + 1] = int16_t(std::lround(dst[f * 2 + 1] * g));
+            }
+            fadeInRemaining_ -= n;
+        }
+    }
+
+    // 3. Click-free fade-out on underrun OR abrupt transition from non-zero audio
+    //    to an all-zero PCM prefix/packet (eliminates hard step-to-zero pop).
+    bool validPrefixAllZero = true;
+    for (size_t i = 0; i < validFrames * kChannels; ++i) {
+        if (dst[i] != 0) { validPrefixAllZero = false; break; }
+    }
+    if (underrunOccurred) {
+        if (validFrames > 0 && !validPrefixAllZero) {
+            const size_t n = std::min(validFrames, kCrossfadeFrames);
+            const size_t start = validFrames - n;
+            for (size_t i = 0; i < n; ++i) {
+                const float g = float(n - 1 - i) / float(n);
+                dst[(start + i) * 2 + 0] = int16_t(std::lround(dst[(start + i) * 2 + 0] * g));
+                dst[(start + i) * 2 + 1] = int16_t(std::lround(dst[(start + i) * 2 + 1] * g));
+            }
+        } else if (lastOutL_ != 0 || lastOutR_ != 0) {
+            const size_t n = std::min<size_t>(frames, 32);
+            for (size_t i = 0; i < n; ++i) {
+                const float g = float(n - 1 - i) / float(n);
+                dst[i * 2 + 0] = int16_t(std::lround(lastOutL_ * g));
+                dst[i * 2 + 1] = int16_t(std::lround(lastOutR_ * g));
+            }
+        }
+        fadeInRemaining_ = kCrossfadeFrames;
+    } else if (validPrefixAllZero) {
+        if (lastOutL_ != 0 || lastOutR_ != 0) {
+            const size_t n = std::min<size_t>(frames, 32);
+            for (size_t i = 0; i < n; ++i) {
+                const float g = float(n - 1 - i) / float(n);
+                dst[i * 2 + 0] = int16_t(std::lround(lastOutL_ * g));
+                dst[i * 2 + 1] = int16_t(std::lround(lastOutR_ * g));
+            }
+        }
+        // Re-arm full fade-in across any intervening all-zero packet so a
+        // tail-frame attack followed by silence never consumes the ramp on zeros.
+        fadeInRemaining_ = kCrossfadeFrames;
+    }
+
+    if (frames > 0) {
+        lastOutL_ = dst[(frames - 1) * 2 + 0];
+        lastOutR_ = dst[(frames - 1) * 2 + 1];
     }
 }
 
@@ -2359,31 +2581,181 @@ size_t RaopSender::fillFrames_(int16_t* dst, size_t want) {
         return 0;
     }
 
+    // Initial / post-FLUSH priming: emit silence while letting the ring accumulate
+    // kPrimeTargetFrames (~24ms) so packet #2 does not starve waiting for r_submix.
+    if (priming_) {
+        const size_t totalAvail = (ring_->availableRead() + inBuf_.size()) / kChannels;
+        if (totalAvail >= kPrimeTargetFrames || primingPkts_ >= kMaxPrimePackets) {
+            priming_ = false;
+            ringFillEmaFrames_ = double(totalAvail);
+            ringFillEmaInit_ = true;
+        } else {
+            ++primingPkts_;
+            std::memset(dst, 0, wantSamples * sizeof(int16_t));
+            lastOutL_ = 0;
+            lastOutR_ = 0;
+            return 0;
+        }
+    }
+
     if (inputRate_ == kRaopRate) {
-        // Return any non-zero attack chunk preserved during silence trim first.
-        if (silentStash_.size() >= wantSamples) {
-            std::memcpy(dst, silentStash_.data(), wantSamples * sizeof(int16_t));
-            silentStash_.erase(silentStash_.begin(), silentStash_.begin() + std::ptrdiff_t(wantSamples));
-            return want;
+        const size_t ringFramesBefore = ring_->availableRead() / kChannels;
+        const size_t stagedFramesBefore = inBuf_.size() / kChannels;
+        const size_t totalAvailBefore = ringFramesBefore + stagedFramesBefore;
+
+        // Hard safety cap (~112ms): only triggers on major OS stall recovery.
+        // Save a 64-frame pre-trim tail to crossfade smoothly into the new position.
+        if (totalAvailBefore > kTrimTriggerFrames) {
+            ++overrunTrimCount_;
+            // Capture current playback tail before discarding excess frames.
+            xfadeTail_.resize(kCrossfadeFrames * kChannels);
+            size_t gotTail = 0;
+            if (!inBuf_.empty()) {
+                const size_t fromIn = std::min(kCrossfadeFrames, inBuf_.size() / kChannels);
+                std::memcpy(xfadeTail_.data(), inBuf_.data(), fromIn * kChannels * sizeof(int16_t));
+                gotTail = fromIn;
+                inBuf_.clear();
+                srcPhase_ = 0.0;
+            }
+            if (gotTail < kCrossfadeFrames) {
+                const size_t need = kCrossfadeFrames - gotTail;
+                const size_t avail = ring_->availableRead() / kChannels;
+                const size_t take = std::min(need, avail);
+                if (take > 0) {
+                    ring_->tryPop(std::span<int16_t>(xfadeTail_.data() + gotTail * kChannels, take * kChannels));
+                    gotTail += take;
+                }
+            }
+            xfadeTail_.resize(gotTail * kChannels);
+            drainRingToFrames_(kTrimTargetFrames);
+            driftMode_ = 0;
+            ringFillEmaFrames_ = double(ring_->availableRead() / kChannels);
+            ringFillEmaInit_ = true;
         }
-        // Consumer-side SPSC cap: allow up to 4 chunks (32ms, safe for 1024-frame
-        // AudioFlinger HAL bursts); if exceeded, trim oldest down to 3 chunks
-        // (leaving ~2 chunks = 16ms after popping this packet).
-        constexpr size_t kMaxSteadySamples = size_t(kFramesPerPacket) * kChannels * 4;
-        if (ring_->availableRead() > kMaxSteadySamples) {
-            drainRingToFrames_(size_t(kFramesPerPacket) * 3);
+
+        // Update smoothed ring occupancy EMA (averages out 20-23ms r_submix sawtooth).
+        const size_t curTotalFrames = (ring_->availableRead() + inBuf_.size()) / kChannels;
+        if (!ringFillEmaInit_) {
+            ringFillEmaFrames_ = double(curTotalFrames);
+            ringFillEmaInit_ = true;
+        } else if (consecutiveSilentPkts_ < 10) {
+            ringFillEmaFrames_ = 0.02 * double(curTotalFrames) + 0.98 * ringFillEmaFrames_;
         }
-        // Pass-through: pop what's there, pad the rest with silence
-        // (player paused / ring priming, the timeline must keep
-        // running or the receiver declares the stream dead).
-        const size_t availFrames = ring_->availableRead() / kChannels;
-        const size_t take = std::min(availFrames, want);
-        if (take > 0)
-            ring_->tryPop(std::span<int16_t>(dst, take * kChannels));
-        if (take < want)
-            std::memset(dst + take * kChannels, 0,
-                        (want - take) * kChannels * sizeof(int16_t));
-        return take;
+
+        // Hysteresis drift controller (imperceptible ±0.15% micro-ASRC):
+        //   - Enter slow (0.9985x) when EMA < 2.5 chunks (~20ms) -> exit back to 1:1 at >= 4.0 chunks (~32ms)
+        //   - Enter fast (1.0015x) when EMA > 6.5 chunks (~52ms) -> exit back to 1:1 at <= 4.5 chunks (~36ms)
+        //   - Inside 20–52ms deadband -> exact 1:1 bit-exact pass-through (zero resampling).
+        if (consecutiveSilentPkts_ < 10) {
+            if (driftMode_ == 0) {
+                if (ringFillEmaFrames_ > double(kFramesPerPacket) * 6.5) driftMode_ = 1;
+                else if (ringFillEmaFrames_ < double(kFramesPerPacket) * 2.5 && curTotalFrames >= want) driftMode_ = -1;
+            } else if (driftMode_ > 0 && ringFillEmaFrames_ <= double(kFramesPerPacket) * 4.5) {
+                driftMode_ = 0;
+            } else if (driftMode_ < 0 && ringFillEmaFrames_ >= double(kFramesPerPacket) * 4.0) {
+                driftMode_ = 0;
+            }
+        } else {
+            driftMode_ = 0;
+        }
+
+        // Fast bit-exact 1:1 path when driftMode_ == 0 and no fractional phase remains.
+        if (driftMode_ == 0 && srcPhase_ == 0.0) {
+            size_t produced = 0;
+            if (!inBuf_.empty()) {
+                const size_t fromIn = std::min(want, inBuf_.size() / kChannels);
+                std::memcpy(dst, inBuf_.data(), fromIn * kChannels * sizeof(int16_t));
+                inBuf_.erase(inBuf_.begin(), inBuf_.begin() + std::ptrdiff_t(fromIn * kChannels));
+                produced += fromIn;
+            }
+            if (produced < want) {
+                const size_t availFrames = ring_->availableRead() / kChannels;
+                const size_t take = std::min(availFrames, want - produced);
+                if (take > 0) {
+                    ring_->tryPop(std::span<int16_t>(dst + produced * kChannels, take * kChannels));
+                    produced += take;
+                }
+            }
+            const bool underrun = (produced < want);
+            if (underrun) {
+                std::memset(dst + produced * kChannels, 0,
+                            (want - produced) * kChannels * sizeof(int16_t));
+                if (consecutiveSilentPkts_ < 10) {
+                    ++underrunCount_;
+                }
+            }
+            applyCrossfadeAndRamps_(dst, want, underrun, produced);
+            return produced;
+        }
+
+        // Smooth micro-ASRC path (±0.15%, ~2.6 cents, completely inaudible).
+        // When driftMode_ returns to 0, compute the exact single-packet step needed
+        // to land on an integer sample boundary (worst case |delta| = 0.5/352 =
+        // 0.00142 < 0.0015), guaranteeing 1-packet convergence with zero oscillation.
+        double step = 1.0;
+        if (driftMode_ > 0) {
+            step = 1.0015;
+        } else if (driftMode_ < 0) {
+            step = 0.9985;
+        } else if (srcPhase_ > 0.0) {
+            const double delta = (srcPhase_ >= 0.5)
+                ? ((1.0 - srcPhase_) / double(want))
+                : (-srcPhase_ / double(want));
+            step = 1.0 + std::clamp(delta, -0.0015, 0.0015);
+        }
+
+        // Pull enough frames into inBuf_ for linear interpolation.
+        size_t bufFrames = inBuf_.size() / kChannels;
+        const size_t needInBuf = want + 4;
+        if (bufFrames < needInBuf) {
+            const size_t ringFrames = ring_->availableRead() / kChannels;
+            const size_t pull = std::min(needInBuf - bufFrames, ringFrames);
+            if (pull > 0) {
+                const size_t old = inBuf_.size();
+                inBuf_.resize(old + pull * kChannels);
+                ring_->tryPop(std::span<int16_t>(inBuf_.data() + old, pull * kChannels));
+                bufFrames += pull;
+            }
+        }
+
+        size_t produced = 0;
+        while (produced < want) {
+            const size_t i0 = size_t(srcPhase_);
+            if (i0 + 1 >= bufFrames) break;
+            const double frac = srcPhase_ - double(i0);
+            const int16_t* a = inBuf_.data() + i0 * kChannels;
+            const int16_t* b = a + kChannels;
+            dst[produced * 2 + 0] = int16_t(std::lround(a[0] + (b[0] - a[0]) * frac));
+            dst[produced * 2 + 1] = int16_t(std::lround(a[1] + (b[1] - a[1]) * frac));
+            srcPhase_ += step;
+            ++produced;
+        }
+
+        const size_t keepFrom = size_t(srcPhase_);
+        if (keepFrom > 0) {
+            const size_t drop = std::min(keepFrom, bufFrames);
+            inBuf_.erase(inBuf_.begin(), inBuf_.begin() + std::ptrdiff_t(drop * kChannels));
+            srcPhase_ -= double(drop);
+        }
+        if (driftMode_ == 0 && (srcPhase_ < 0.005 || srcPhase_ > 0.995)) {
+            if (srcPhase_ > 0.995 && inBuf_.size() >= kChannels) {
+                inBuf_.erase(inBuf_.begin(), inBuf_.begin() + kChannels);
+            }
+            srcPhase_ = 0.0;
+        }
+
+        const bool underrun = (produced < want);
+        if (underrun) {
+            std::memset(dst + produced * kChannels, 0,
+                        (want - produced) * kChannels * sizeof(int16_t));
+            srcPhase_ = 0.0;
+            driftMode_ = 0;
+            if (consecutiveSilentPkts_ < 10) {
+                ++underrunCount_;
+            }
+        }
+        applyCrossfadeAndRamps_(dst, want, underrun, produced);
+        return produced;
     }
 
     // Linear-interpolation resample deviceRate -> 44100. Deliberately
@@ -2462,8 +2834,9 @@ void RaopSender::onControlDatagram_(std::span<const uint8_t> dg, const RaopEndpo
     }
     if (type != 0x55) return;   // only retransmit requests expected
     ++retransmitReqCount_;
-    // Adaptive latency safety: >=3 retransmit requests in a 5s window while
-    // below 350ms (15435f) triggers a +50ms (2205f) step-up, capped at 350ms.
+    // Adaptive latency safety: >=4 retransmit requests in a 5s window while
+    // below 500ms (22050f) triggers a +75ms (3307f) step-up (15s cooldown),
+    // giving congested Wi-Fi headroom without flapping on isolated packet loss.
     if (state_ == State::Streaming) {
         const Clock::time_point now = now_();
         recentRetxTimes_.push_back(now);
@@ -2471,10 +2844,10 @@ void RaopSender::onControlDatagram_(std::span<const uint8_t> dg, const RaopEndpo
                && (now - recentRetxTimes_.front()) > std::chrono::seconds(5)) {
             recentRetxTimes_.pop_front();
         }
-        constexpr uint32_t kMaxAutoLatencyFrames = 15435u; // 350ms
-        constexpr uint32_t kStepUpFrames = 2205u;          // +50ms
-        if (recentRetxTimes_.size() >= 3 && latency_ < kMaxAutoLatencyFrames
-            && (!hasSteppedUp_ || (now - lastStepUpTime_) >= std::chrono::seconds(5))) {
+        constexpr uint32_t kMaxAutoLatencyFrames = 22050u; // 500ms
+        constexpr uint32_t kStepUpFrames = 3307u;          // +75ms
+        if (recentRetxTimes_.size() >= 4 && latency_ < kMaxAutoLatencyFrames
+            && (!hasSteppedUp_ || (now - lastStepUpTime_) >= std::chrono::seconds(15))) {
             const uint32_t nextLat = std::min<uint32_t>(kMaxAutoLatencyFrames, latency_ + kStepUpFrames);
             recentRetxTimes_.clear();
             lastStepUpTime_ = now;

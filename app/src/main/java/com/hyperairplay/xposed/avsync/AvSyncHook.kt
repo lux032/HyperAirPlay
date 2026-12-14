@@ -28,8 +28,8 @@ import java.util.concurrent.atomic.AtomicLong
 object AvSyncHook {
     private const val TAG = "HyperAirPlay-AvSync"
     private const val COMPANION_PACKAGE = "com.hyperairplay"
-    private const val MIN_PLAY_DURATION_FOR_FLUSH_MS = 150L
-    private const val FLUSH_HINT_DEBOUNCE_MS = 150L
+    private const val MIN_PLAY_DURATION_FOR_FLUSH_MS = 500L
+    private const val FLUSH_HINT_DEBOUNCE_MS = 400L
 
     @Volatile
     private var activeTimestampOffsetMs: Long = 0L
@@ -418,16 +418,23 @@ object AvSyncHook {
             return
         }
         if (!isMediaTrack(track)) return
-        val startedAt = if (removeEntry) {
-            playingTracks.remove(track)
-        } else {
-            playingTracks[track]
-        } ?: return
+        val startedAt: Long
+        val hasOtherPlayingTrack: Boolean
+        synchronized(playingTracks) {
+            val s = if (removeEntry) playingTracks.remove(track) else playingTracks[track]
+            if (s == null) return
+            startedAt = s
+            hasOtherPlayingTrack = if (removeEntry) playingTracks.isNotEmpty() else playingTracks.size > 1
+        }
+        // Do not emit FLUSH if another media track in the same app is still actively playing.
+        if (hasOtherPlayingTrack) return
 
         val now = SystemClock.uptimeMillis()
         if (now - startedAt < MIN_PLAY_DURATION_FOR_FLUSH_MS) return
         if (!removeEntry) {
-            playingTracks[track] = now
+            synchronized(playingTracks) {
+                playingTracks[track] = now
+            }
         }
 
         val prevHint = lastFlushHintUptimeMs.get()

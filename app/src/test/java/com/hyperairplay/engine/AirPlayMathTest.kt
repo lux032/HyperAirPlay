@@ -28,7 +28,10 @@ class AirPlayMathTest {
 
     @Test
     fun defaultsAndSplitLatencyFormulas_matchContract() {
-        assertEquals(280, AirPlayMath.DEFAULT_REALTIME_TARGET_LATENCY_MS)
+        assertEquals(350, AirPlayMath.DEFAULT_REALTIME_TARGET_LATENCY_MS)
+        assertEquals(280, AirPlayMath.LATENCY_PRESET_LOW_MS)
+        assertEquals(350, AirPlayMath.LATENCY_PRESET_BALANCED_MS)
+        assertEquals(500, AirPlayMath.LATENCY_PRESET_STABLE_MS)
         assertEquals(23L, AirPlayMath.DEFAULT_REALTIME_SUBMIX_MS)
         assertEquals(24L, AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS)
 

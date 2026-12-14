@@ -212,6 +212,43 @@ std::optional<Bytes> chacha20Poly1305Decrypt(const Bytes& key,
     return out;
 }
 
+struct ChaCha20Poly1305AudioCipher::Impl {
+    mbedtls_chachapoly_context ctx;
+    bool keyed = false;
+    Impl() { mbedtls_chachapoly_init(&ctx); }
+    ~Impl() { mbedtls_chachapoly_free(&ctx); }
+};
+
+ChaCha20Poly1305AudioCipher::ChaCha20Poly1305AudioCipher() : d_(new Impl) {}
+ChaCha20Poly1305AudioCipher::~ChaCha20Poly1305AudioCipher() { delete d_; }
+
+bool ChaCha20Poly1305AudioCipher::setKey(const uint8_t* key32, size_t len) {
+    d_->keyed = false;
+    if (!key32 || len != 32) return false;
+    if (mbedtls_chachapoly_setkey(&d_->ctx, key32) != 0) return false;
+    d_->keyed = true;
+    return true;
+}
+
+bool ChaCha20Poly1305AudioCipher::encryptPacket(uint64_t counter,
+                                                const uint8_t* aad, size_t aadLen,
+                                                const uint8_t* plaintext, size_t plaintextLen,
+                                                uint8_t* outBuf) {
+    if (!d_->keyed || !outBuf) return false;
+    uint8_t nonce12[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 8; ++i) {
+        nonce12[4 + i] = static_cast<uint8_t>((counter >> (8 * i)) & 0xFFu);
+    }
+    uint8_t* tagOut = outBuf + plaintextLen;
+    const int rc = mbedtls_chachapoly_encrypt_and_tag(
+        &d_->ctx, plaintextLen, nonce12,
+        aad, aadLen,
+        plaintext, outBuf, tagOut);
+    if (rc != 0) return false;
+    std::memcpy(tagOut + 16, nonce12 + 4, 8);
+    return true;
+}
+
 // ── X25519 (raw, via the vendored ladder) ─────────────────────────────
 
 X25519KeyPair x25519Generate() {

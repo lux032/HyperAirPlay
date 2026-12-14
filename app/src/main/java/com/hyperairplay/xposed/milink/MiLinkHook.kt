@@ -21,6 +21,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 object MiLinkHook {
     private const val TAG = "HyperAirPlay-MiLink"
@@ -38,6 +39,7 @@ object MiLinkHook {
 
     private val devices = CopyOnWriteArrayList<AirPlayDeviceParcel>()
     private val binders = ConcurrentHashMap<String, AirPlayDeviceBinder>()
+    private val captureGeneration = AtomicLong(0L)
 
     @Volatile
     private var targetClassLoader: ClassLoader? = null
@@ -366,6 +368,7 @@ object MiLinkHook {
         binder.updateState(AirPlayDeviceBinder.SELECT_SELECTING, AirPlayDeviceBinder.CONN_CONNECTING)
         triggerMiPlayDeviceRefresh()
 
+        val myGen = captureGeneration.incrementAndGet()
         worker.execute {
             val ctx = serviceContext
             val bridge = bridgeService
@@ -383,11 +386,15 @@ object MiLinkHook {
                 return@execute
             }
             val capOk = capturer.start(ctx, writePfd) { reason ->
-                log("Audio capture broken ($reason), stopping session")
-                stopActiveAirPlaySession(notifyBridge = true)
+                if (captureGeneration.get() != myGen) {
+                    log("Ignoring stale pipe break for $deviceId ($reason)")
+                    return@start
+                }
+                log("Audio capture broken ($reason), stopping pipe session for $deviceId")
+                stopActiveAirPlaySession(notifyBridge = true, onlyIfPipeDeviceId = deviceId)
             }
             if (!capOk) {
-                stopActiveAirPlaySession(notifyBridge = true)
+                stopActiveAirPlaySession(notifyBridge = true, onlyIfPipeDeviceId = deviceId)
             }
         }
         return 0
@@ -412,7 +419,8 @@ object MiLinkHook {
         }
     }
 
-    private fun stopActiveAirPlaySession(notifyBridge: Boolean) {
+    private fun stopActiveAirPlaySession(notifyBridge: Boolean, onlyIfPipeDeviceId: String? = null) {
+        captureGeneration.incrementAndGet()
         val prevId = activeDeviceId
         activeDeviceId = null
         isStreaming = false
@@ -428,13 +436,20 @@ object MiLinkHook {
         }
         if (notifyBridge) {
             worker.execute {
-                runCatching { bridgeService?.stopSession() }
+                runCatching {
+                    if (onlyIfPipeDeviceId != null) {
+                        bridgeService?.stopPipeSessionIfActive(onlyIfPipeDeviceId)
+                    } else {
+                        bridgeService?.stopSession()
+                    }
+                }
             }
         }
         triggerMiPlayDeviceRefresh()
     }
 
     private fun cleanupActiveSession(reason: String) {
+        captureGeneration.incrementAndGet()
         val prevId = activeDeviceId
         activeDeviceId = null
         isStreaming = false

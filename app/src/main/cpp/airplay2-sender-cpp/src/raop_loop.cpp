@@ -259,19 +259,31 @@ uint16_t RaopLoop::udpBind(RaopUdp which) {
     int rcvbuf = 256 * 1024;   // best effort, retransmit requests are bursty
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
     if (which == RaopUdp::Audio) {
-        int sndbuf = 64 * 1024;   // avoid kernel bufferbloat on transient Wi-Fi stalls
+        int sndbuf = 128 * 1024;   // absorb transient catch-up bursts without bufferbloat
         ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
-    }
-    // WMM QoS: DSCP EF (0xB8 -> AC_VO), fallback CS5 (0xA0 -> AC_VI).
-    int tos = 0xB8;
-    if (::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos)) != 0) {
-        tos = 0xA0;
-        ::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
-    }
+        // WMM QoS: DSCP AF41 (0x88 -> AC_VI, Apple AV streaming class; preserves Wi-Fi A-MPDU
+        // aggregation on 1440B audio frames instead of hitting small AC_VO voice queues).
+        int tos = 0x88;
+        if (::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos)) != 0) {
+            tos = 0x80; // CS4 fallback -> AC_VI
+            ::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+        }
 #ifdef SO_PRIORITY
-    int prio = 6;   // max unprivileged Linux socket priority
-    ::setsockopt(fd, SOL_SOCKET, SO_PRIORITY, reinterpret_cast<const char*>(&prio), sizeof(prio));
+        int prio = 5;   // AC_VI priority without starving AC_VO control/timing
+        ::setsockopt(fd, SOL_SOCKET, SO_PRIORITY, reinterpret_cast<const char*>(&prio), sizeof(prio));
 #endif
+    } else {
+        // Tiny latency-critical Timing / Control packets use DSCP EF (0xB8 -> AC_VO).
+        int tos = 0xB8;
+        if (::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos)) != 0) {
+            tos = 0xA0;
+            ::setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+        }
+#ifdef SO_PRIORITY
+        int prio = 6;   // max unprivileged Linux socket priority
+        ::setsockopt(fd, SOL_SOCKET, SO_PRIORITY, reinterpret_cast<const char*>(&prio), sizeof(prio));
+#endif
+    }
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -369,12 +381,12 @@ void RaopLoop::pump(RaopSender& sender, std::chrono::milliseconds maxWait) {
     if (waitMs < 0) waitMs = 0;
 #endif
 
-    // 3. snapshot the live sockets.
+    // 3. snapshot the live sockets (stack arrays: zero heap allocs per 8ms pump).
     struct Entry { bool tcp; size_t idx; sock_t fd; uint32_t gen; };
-    std::vector<pollfd_t> pfds;
-    std::vector<Entry>    entries;
-    pfds.reserve(6);
-    entries.reserve(5);
+    std::array<pollfd_t, 6> pfds{};
+    std::array<Entry, 5>    entries{};
+    size_t pfdCount = 0;
+    size_t entryCount = 0;
     for (size_t i = 0; i < d.tcp.size(); ++i) {
         const TcpSlot& s = d.tcp[i];
         if (s.fd == kBadSock) continue;
@@ -382,8 +394,8 @@ void RaopLoop::pump(RaopSender& sender, std::chrono::milliseconds maxWait) {
         p.fd = s.fd;
         p.events = s.connecting ? kPollOut
                  : short(kPollIn | (s.outOff < s.out.size() ? kPollOut : 0));
-        pfds.push_back(p);
-        entries.push_back({true, i, s.fd, s.gen});
+        pfds[pfdCount++] = p;
+        entries[entryCount++] = {true, i, s.fd, s.gen};
     }
     for (size_t i = 0; i < d.udp.size(); ++i) {
         const UdpSlot& u = d.udp[i];
@@ -391,46 +403,46 @@ void RaopLoop::pump(RaopSender& sender, std::chrono::milliseconds maxWait) {
         pollfd_t p{};
         p.fd = u.fd;
         p.events = kPollIn;
-        pfds.push_back(p);
-        entries.push_back({false, i, u.fd, u.gen});
+        pfds[pfdCount++] = p;
+        entries[entryCount++] = {false, i, u.fd, u.gen};
     }
 #ifdef __linux__
     size_t wakePfdIdx = SIZE_MAX;
     if (d.wakeFd >= 0) {
-        wakePfdIdx = pfds.size();
+        wakePfdIdx = pfdCount;
         pollfd_t wp{};
         wp.fd = d.wakeFd;
         wp.events = kPollIn;
-        pfds.push_back(wp);
+        pfds[pfdCount++] = wp;
     }
 #endif
 
     // 4. wait.
     int ready = 0;
 #ifdef __linux__
-    if (pfds.empty()) {
+    if (pfdCount == 0) {
         if (waitNs > 0) std::this_thread::sleep_for(nanoseconds(waitNs));
     } else {
         timespec ts{};
         ts.tv_sec  = static_cast<time_t>(waitNs / 1000000000LL);
         ts.tv_nsec = static_cast<long>(waitNs % 1000000000LL);
-        ready = ::ppoll(pfds.data(), nfds_t(pfds.size()), &ts, nullptr);
+        ready = ::ppoll(pfds.data(), nfds_t(pfdCount), &ts, nullptr);
     }
     if (ready > 0 && wakePfdIdx != SIZE_MAX && (pfds[wakePfdIdx].revents & kPollIn)) {
         uint64_t val = 0;
         while (::read(d.wakeFd, &val, sizeof(val)) > 0) {}
     }
 #else
-    if (pfds.empty()) {
+    if (pfdCount == 0) {
         if (waitMs > 0) std::this_thread::sleep_for(milliseconds(waitMs));
     } else {
-        ready = pollSockets(pfds.data(), pfds.size(), int(waitMs));
+        ready = pollSockets(pfds.data(), pfdCount, int(waitMs));
     }
 #endif
 
     // 5. deliver. every sender call may close/open slots: re-validate by
     //    (fd, generation) before touching a slot again.
-    for (size_t i = 0; ready > 0 && i < entries.size(); ++i) {
+    for (size_t i = 0; ready > 0 && i < entryCount; ++i) {
         const short re = pfds[i].revents;
         if (!re) continue;
         const Entry& e = entries[i];

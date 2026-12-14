@@ -123,6 +123,13 @@ class AirPlayBridgeService : Service() {
             checkCaller()
             coordinator.reportMiLinkHookActive(active, detail.orEmpty())
         }
+
+        override fun stopPipeSessionIfActive(deviceId: String?) {
+            checkCaller()
+            if (!deviceId.isNullOrEmpty()) {
+                coordinator.stopPipeSessionIfActive(deviceId)
+            }
+        }
     }
 
     companion object {

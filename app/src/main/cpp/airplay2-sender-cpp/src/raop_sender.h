@@ -187,6 +187,10 @@ public:
     uint32_t receiverReportedLatencyFrames() const { return receiverReportedLatency_; }
     uint32_t feedbackRttMs() const { return feedbackRttMs_; }
     uint64_t retransmitReqCount() const { return retransmitReqCount_; }
+    uint64_t underrunCount() const { return underrunCount_; }
+    uint64_t overrunTrimCount() const { return overrunTrimCount_; }
+    size_t   stagedInputFrames() const { return inBuf_.size() / 2; }
+    const std::string& lastError() const { return lastError_; }
     uint32_t estimatedLatencyMs() const {
         const uint32_t frames = receiverReportedLatency_ > latency_ ? receiverReportedLatency_ : latency_;
         return uint32_t((uint64_t(frames) * 1000ULL) / 44100ULL);
@@ -218,6 +222,7 @@ private:
     void onHandshakeTimeout_();
     void onPinTimeout_();
     void onFeedbackTimer_();
+    void onFlushTimeout_();
 
     // RTSP plumbing (plain-text request/response over one TCP socket;
     // requests are answered in order, so a method FIFO routes replies).
@@ -288,10 +293,11 @@ private:
     // Streaming
     void onPacerTick_();
     void sendAudioPacket_();
-    std::string encodeAlacFrame_(const int16_t* frames, int nFrames);   // #90 ALAC, one 352-frame packet
+    size_t encodeAlacFrameInto_(const int16_t* frames, int nFrames, uint8_t* outBuf);
     size_t fillFrames_(int16_t* dst, size_t want); // ring -> 44.1 kHz frames
     size_t drainRingToFrames_(size_t keepFrames);  // consumer-side SPSC trim
-    void drainSilentRing_();                       // trim extra silent chunks without dropping attacks
+    void drainSilentRing_();                       // trim extra silent chunks while keeping jitter headroom
+    void applyCrossfadeAndRamps_(int16_t* dst, size_t frames, bool underrunOccurred, size_t validFrames);
     void applyLatencyStepUp_(uint32_t newLatencyFrames);
     void sendSyncPacket_(bool first);
     void onControlDatagram_(std::span<const uint8_t> dg, const RaopEndpoint& from);  // retransmit requests
@@ -363,6 +369,7 @@ private:
     Timer_   timeout_;       // handshake watchdog
     Timer_   pinTimeout_;    // on-screen-PIN wait watchdog (user-driven)
     Timer_   feedbackTimer_; // 25 s /feedback keep-alive (if supported)
+    Timer_   flushTimeout_;  // mid-stream FLUSH 200 OK watchdog
     Clock::time_point clockStart_{};     // monotonic pacing reference
     bool     ntpAnchored_ = false;       // monotonic-anchored NTP epoch state
     Clock::time_point ntpSteadyBase_{};
@@ -374,6 +381,8 @@ private:
     uint64_t diagTimingRx_ = 0;
     uint64_t diagControlRx_ = 0;
     uint64_t retransmitReqCount_ = 0;    // type=0x55 retransmit requests only
+    uint64_t underrunCount_ = 0;         // local ring underruns during active audio
+    uint64_t overrunTrimCount_ = 0;      // local ring overflow crossfade trims
     uint32_t feedbackRttMs_ = 0;         // latest POST /feedback RTT (ms)
     std::deque<Clock::time_point> pendingFeedbackTimes_;
     std::deque<Clock::time_point> recentRetxTimes_;
@@ -382,6 +391,8 @@ private:
     uint32_t pendingStepUpLatency_ = 0;
     bool     pendingSyncAfterFlush_ = false;
     bool     awaitingMidStreamFlush_ = false;
+    int      pendingFlushCseq_ = -1;
+    std::string lastError_;
     uint32_t consecutiveSilentPkts_ = 0;
     int32_t  diagPeakAbs_ = 0;
     uint64_t diagNonZeroPkts_ = 0;
@@ -394,10 +405,18 @@ private:
     // -- input conditioning (device rate -> 44.1 kHz) -----------------
     RingBuffer<int16_t>* ring_ = nullptr;
     uint32_t inputRate_ = 44100;
-    std::vector<int16_t> inBuf_;   // unconsumed input samples (interleaved)
-    std::vector<int16_t> silentStash_; // non-zero chunk preserved during silence trim
-    size_t   inReadFrames_ = 0;    // consumed frames at inBuf_'s front
-    double   srcPhase_ = 0.0;      // fractional input-frame position
+    std::vector<int16_t> inBuf_;       // unconsumed input samples (interleaved)
+    size_t   inReadFrames_ = 0;        // consumed frames at inBuf_'s front
+    double   srcPhase_ = 0.0;          // fractional input-frame position
+    double   ringFillEmaFrames_ = 0.0; // smoothed local jitter-buffer occupancy
+    bool     ringFillEmaInit_ = false;
+    int      driftMode_ = 0;           // -1 slow (build cushion), 0 exact 1:1, +1 fast (drain excess)
+    bool     priming_ = false;         // wait for initial jitter cushion at start / post-FLUSH
+    int      primingPkts_ = 0;
+    size_t   fadeInRemaining_ = 0;     // cross-packet fade-in progress (0 = done, kCrossfadeFrames = waiting/ramping)
+    int16_t  lastOutL_ = 0;            // last emitted L/R sample for click-free decay
+    int16_t  lastOutR_ = 0;
+    std::vector<int16_t> xfadeTail_;   // saved pre-trim tail for crossfade splice (interleaved)
 
     // -- retransmit backlog (last 1024 packets, slot = seq & 0x3FF) ---
     std::vector<std::string> backlog_;

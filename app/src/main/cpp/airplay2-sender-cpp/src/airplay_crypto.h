@@ -65,6 +65,28 @@ std::optional<Bytes> chacha20Poly1305Decrypt(const Bytes& key,
 // audio + control channels (the 4-byte zero pad is added internally).
 Bytes counterNonce8(uint64_t counter);
 
+// Reusable pre-keyed ChaCha20-Poly1305 AEAD for the hot audio packet path
+// (eliminates per-packet key setup and heap allocations at 125 pps).
+class ChaCha20Poly1305AudioCipher {
+public:
+    ChaCha20Poly1305AudioCipher();
+    ~ChaCha20Poly1305AudioCipher();
+    ChaCha20Poly1305AudioCipher(const ChaCha20Poly1305AudioCipher&) = delete;
+    ChaCha20Poly1305AudioCipher& operator=(const ChaCha20Poly1305AudioCipher&) = delete;
+
+    bool setKey(const uint8_t* key32, size_t len);
+    // Writes ciphertext (plaintextLen) + 16-byte Poly1305 tag + 8-byte LE nonce
+    // into `outBuf` (must hold at least plaintextLen + 24 bytes).
+    bool encryptPacket(uint64_t counter,
+                       const uint8_t* aad, size_t aadLen,
+                       const uint8_t* plaintext, size_t plaintextLen,
+                       uint8_t* outBuf);
+
+private:
+    struct Impl;
+    Impl* d_;
+};
+
 // ── X25519 ECDH (Mbed TLS, curve25519) ───────────────────────────────
 struct X25519KeyPair { Bytes pub; Bytes priv; };   // 32 bytes each
 X25519KeyPair x25519Generate();

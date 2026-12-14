@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.util.Log
 import java.net.DatagramPacket
 import java.net.Inet4Address
@@ -26,11 +27,16 @@ class MdnsDiscoveryClient(
 ) {
     private val running = AtomicBoolean(false)
     private val activeScan = AtomicBoolean(false)
+    private val streamingMode = AtomicBoolean(false)
+    private val scheduleLock = Any()
     private val executor = Executors.newScheduledThreadPool(2)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var rxThread: Thread? = null
     private var socket: MulticastSocket? = null
     private var periodicFuture: ScheduledFuture<*>? = null
+    private var currentIntervalMs: Long = -1L
+    @Volatile
+    private var lastQueryUptimeMs: Long = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     fun start() {
@@ -52,21 +58,33 @@ class MdnsDiscoveryClient(
         executor.execute { sendQueries() }
         executor.schedule({ if (running.get()) sendQueries() }, 800, TimeUnit.MILLISECONDS)
         executor.schedule({ if (running.get()) sendQueries() }, 2200, TimeUnit.MILLISECONDS)
-        schedulePeriodic(10_000L)
+        reschedulePeriodicLocked()
     }
 
     fun stopActiveScan() {
         activeScan.set(false)
-        if (running.get()) {
-            schedulePeriodic(15_000L)
-        }
+        reschedulePeriodicLocked()
+    }
+
+    /**
+     * Slows periodic mDNS multicast polling while audio is actively streaming
+     * (25s, safely below the 30s min device TTL so non-pinned devices never vanish).
+     */
+    fun setStreamingMode(streaming: Boolean) {
+        val prev = streamingMode.getAndSet(streaming)
+        if (prev == streaming) return
+        reschedulePeriodicLocked()
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         activeScan.set(false)
-        periodicFuture?.cancel(true)
-        periodicFuture = null
+        streamingMode.set(false)
+        synchronized(scheduleLock) {
+            periodicFuture?.cancel(true)
+            periodicFuture = null
+            currentIntervalMs = -1L
+        }
         unregisterWifiCallback()
         runCatching { socket?.close() }
         socket = null
@@ -76,13 +94,33 @@ class MdnsDiscoveryClient(
         log("Stopped mDNS discovery client")
     }
 
-    private fun schedulePeriodic(intervalMs: Long) {
-        periodicFuture?.cancel(false)
-        periodicFuture = executor.scheduleWithFixedDelay({
-            if (!running.get()) return@scheduleWithFixedDelay
-            registry.pruneExpired()
-            sendQueries()
-        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS)
+    private fun reschedulePeriodicLocked() {
+        synchronized(scheduleLock) {
+            if (!running.get()) return
+            val intervalMs = when {
+                streamingMode.get() -> STREAMING_POLL_MS
+                activeScan.get() -> 10_000L
+                else -> 15_000L
+            }
+            if (periodicFuture != null && currentIntervalMs == intervalMs) {
+                return
+            }
+            val now = SystemClock.uptimeMillis()
+            val last = lastQueryUptimeMs
+            val initialDelayMs = if (last > 0L) {
+                val elapsed = (now - last).coerceAtLeast(0L)
+                (intervalMs - elapsed).coerceIn(1_000L, intervalMs)
+            } else {
+                intervalMs
+            }
+            periodicFuture?.cancel(false)
+            currentIntervalMs = intervalMs
+            periodicFuture = executor.scheduleWithFixedDelay({
+                if (!running.get()) return@scheduleWithFixedDelay
+                registry.pruneExpired()
+                sendQueries()
+            }, initialDelayMs, intervalMs, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun startSocketLoop() {
@@ -150,6 +188,7 @@ class MdnsDiscoveryClient(
                 val query = MdnsPacketCodec.buildPtrQuery(svc, unicastResponse = true)
                 s.send(DatagramPacket(query, query.size, group, MDNS_PORT))
             }
+            lastQueryUptimeMs = SystemClock.uptimeMillis()
         }.onFailure {
             log("mDNS query send failed: ${it.message}")
         }
@@ -217,5 +256,6 @@ class MdnsDiscoveryClient(
         private const val TAG = "HyperAirPlay-mDNS"
         private const val MDNS_GROUP = "224.0.0.251"
         private const val MDNS_PORT = 5353
+        private const val STREAMING_POLL_MS = 25_000L
     }
 }
