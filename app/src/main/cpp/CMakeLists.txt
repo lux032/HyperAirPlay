@@ -16,6 +16,11 @@ add_library(hyperairplay SHARED
     hyperairplay_jni.cpp
 )
 
+target_include_directories(hyperairplay
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../zygisk-avsync/include
+)
+
 find_library(log-lib log)
 
 target_link_libraries(hyperairplay

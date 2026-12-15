@@ -3,6 +3,7 @@
 build/
 app/build/
 app/.cxx/
+zygisk-avsync/build/
 local.properties
 *.iml
 .idea/

@@ -3,12 +3,14 @@ package com.hyperairplay.service
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Process
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -20,14 +22,30 @@ import kotlin.math.sqrt
 
 object AcousticCalibratorMath {
     const val SAMPLE_RATE = 44100
-    const val DEFAULT_CHIRP_DURATION_MS = 40
+    const val DEFAULT_CHIRP_DURATION_MS = 50
     const val DEFAULT_F0_HZ = 800.0
-    const val DEFAULT_F1_HZ = 4000.0
-    const val DEFAULT_MIC_BASELINE_MS = 15L
-    private const val FIRST_PEAK_RATIO = 0.70
+    const val DEFAULT_F1_HZ = 4500.0
+    const val DEFAULT_MIC_TIMESTAMP_RESIDUAL_MS = 5L
+    const val DEFAULT_MIC_BASELINE_MS = 25L
+
+    private const val BANDPASS_LOW_HZ = 650.0
+    private const val BANDPASS_HIGH_HZ = 5200.0
+    private const val BANDPASS_TAPER_HZ = 120.0
+    private const val FIRST_PEAK_RATIO = 0.50
     private const val MIN_NORM_CORR = 0.25
+    private const val MIN_PEAK_TO_MEDIAN_SNR = 4.0
+    private const val INLIER_TOLERANCE_MS = 25.0
+    private const val MAX_INLIER_SPREAD_MS = 25.0
+    private const val MAX_TWO_SAMPLE_SPREAD_MS = 15.0
     private const val MIN_CALIBRATION_OFFSET_MS = -250L
     private const val MAX_CALIBRATION_OFFSET_MS = 400L
+
+    data class AggregatedDelay(
+        val medianMs: Double,
+        val inlierCount: Int,
+        val totalCount: Int,
+        val spreadMs: Double
+    )
 
     fun generateLogChirp(
         sampleRate: Int = SAMPLE_RATE,
@@ -55,17 +73,16 @@ object AcousticCalibratorMath {
     }
 
     /**
-     * Detects the first-arrival acoustic propagation delay using FFT analytic cross-correlation
-     * envelope. First validates peak normalized correlation (>= 0.25) to reject noise, then scans
-     * forward from [minDelayMs] to [maxDelayMs] for the first peak >= 70% of the global maximum
-     * envelope amplitude so later room echoes/reverb are ignored.
+     * Detects the first-arrival acoustic propagation delay using zero-phase FFT bandpass filtering
+     * followed by analytic Hilbert-envelope cross-correlation with local energy normalization,
+     * peak-to-median SNR validation, and parabolic sub-sample interpolation.
      */
     fun findFirstArrivalDelayMs(
         reference: FloatArray,
         recorded: FloatArray,
         sampleRate: Int = SAMPLE_RATE,
         minDelayMs: Int = 50,
-        maxDelayMs: Int = 900
+        maxDelayMs: Int = 950
     ): Double? {
         if (sampleRate <= 0 || reference.isEmpty() || recorded.size < reference.size) return null
         val refLen = reference.size
@@ -81,15 +98,6 @@ object AcousticCalibratorMath {
         }
         if (refEnergy <= 1e-12) return null
 
-        // Prefix sum of recorded signal energy for O(1) local window normalization
-        val prefixSq = DoubleArray(recLen + 1)
-        var acc = 0.0
-        for (i in 0 until recLen) {
-            val s = recorded[i].toDouble()
-            acc += s * s
-            prefixSq[i + 1] = acc
-        }
-
         val fftSize = nextPow2(recLen + refLen)
         val xRe = DoubleArray(fftSize)
         val xIm = DoubleArray(fftSize)
@@ -102,7 +110,25 @@ object AcousticCalibratorMath {
         fft(xRe, xIm, inverse = false)
         fft(rRe, rIm, inverse = false)
 
-        // Cross-correlation spectrum C[k] = X[k] * conj(R[k])
+        // Zero-phase bandpass in frequency domain (650..5200 Hz with smooth cosine taper)
+        // removes low-frequency room rumble/AC hum and ultrasonic noise before both
+        // cross-correlation and local-window energy normalization.
+        applyBandpassSpectrum(xRe, xIm, sampleRate)
+
+        val bpRe = xRe.copyOf()
+        val bpIm = xIm.copyOf()
+        fft(bpRe, bpIm, inverse = true)
+
+        // Prefix sum of bandpassed recorded signal energy for O(1) local window normalization
+        val prefixSq = DoubleArray(recLen + 1)
+        var acc = 0.0
+        for (i in 0 until recLen) {
+            val s = bpRe[i]
+            acc += s * s
+            prefixSq[i + 1] = acc
+        }
+
+        // Cross-correlation spectrum C[k] = X_bp[k] * conj(R[k])
         val cRe = DoubleArray(fftSize)
         val cIm = DoubleArray(fftSize)
         for (k in 0 until fftSize) {
@@ -143,6 +169,10 @@ object AcousticCalibratorMath {
 
         if (maxRaw <= 1e-6 || maxNorm < MIN_NORM_CORR) return null
 
+        // Validate peak stands clearly above the background envelope floor in this window
+        val envFloor = approximateMedian(rawEnv)
+        if (envFloor > 0.0 && (maxRaw / envFloor) < MIN_PEAK_TO_MEDIAN_SNR) return null
+
         val threshold = maxRaw * FIRST_PEAK_RATIO
         val clusterWindow = ((sampleRate * 4L) / 1000L).toInt().coerceAtLeast(4) // 4ms peak cluster
 
@@ -168,8 +198,51 @@ object AcousticCalibratorMath {
             }
         }
 
-        val detectedLag = minLag + bestIdx
-        return (detectedLag.toDouble() * 1000.0) / sampleRate.toDouble()
+        // Parabolic sub-sample refinement around the envelope apex
+        var subSampleDelta = 0.0
+        if (bestIdx in 1 until (span - 1)) {
+            val yM = rawEnv[bestIdx - 1]
+            val y0 = rawEnv[bestIdx]
+            val yP = rawEnv[bestIdx + 1]
+            val denom = yM - 2.0 * y0 + yP
+            if (denom < -1e-12) {
+                subSampleDelta = (0.5 * (yM - yP) / denom).coerceIn(-0.5, 0.5)
+            }
+        }
+
+        val detectedLag = minLag.toDouble() + bestIdx.toDouble() + subSampleDelta
+        return (detectedLag * 1000.0) / sampleRate.toDouble()
+    }
+
+    /**
+     * Aggregates per-chirp delay measurements using median-centered inlier filtering and spread
+     * consistency validation so scattered false detections never produce bogus calibrations.
+     */
+    fun aggregateDetections(values: List<Double>): AggregatedDelay? {
+        if (values.size < 2) return null
+        val initialMedian = median(values) ?: return null
+        val inliers = values.filter { abs(it - initialMedian) <= INLIER_TOLERANCE_MS }
+        if (values.size == 2) {
+            if (inliers.size < 2) return null
+            val spread = abs(values[1] - values[0])
+            if (spread > MAX_TWO_SAMPLE_SPREAD_MS) return null
+            return AggregatedDelay(
+                medianMs = initialMedian,
+                inlierCount = 2,
+                totalCount = 2,
+                spreadMs = spread
+            )
+        }
+        if (inliers.size < 2 || inliers.size * 2 < values.size) return null
+        val finalMedian = median(inliers) ?: return null
+        val spread = (inliers.maxOrNull() ?: finalMedian) - (inliers.minOrNull() ?: finalMedian)
+        if (spread > MAX_INLIER_SPREAD_MS) return null
+        return AggregatedDelay(
+            medianMs = finalMedian,
+            inlierCount = inliers.size,
+            totalCount = values.size,
+            spreadMs = spread
+        )
     }
 
     fun median(values: List<Double>): Double? {
@@ -183,12 +256,135 @@ object AcousticCalibratorMath {
         }
     }
 
+    fun medianLong(values: List<Long>): Long? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            sorted[mid - 1] + (sorted[mid] - sorted[mid - 1]) / 2L
+        }
+    }
+
+    fun projectTimestampNs(
+        anchorFrame: Long,
+        anchorNanoTime: Long,
+        targetFrame: Long,
+        sampleRate: Int
+    ): Long {
+        if (sampleRate <= 0) return anchorNanoTime
+        val deltaFrames = targetFrame - anchorFrame
+        val deltaNs = ((deltaFrames.toDouble() * 1_000_000_000.0) / sampleRate.toDouble()).roundToLong()
+        return anchorNanoTime + deltaNs
+    }
+
+    fun computeInterceptNs(
+        framePosition: Long,
+        nanoTime: Long,
+        sampleRate: Int
+    ): Long {
+        return projectTimestampNs(framePosition, nanoTime, 0L, sampleRate)
+    }
+
+    fun isSaneRecordTimestamp(
+        anchorFrame: Long,
+        anchorNanoTime: Long,
+        readFrames: Long,
+        readNowNanoTime: Long,
+        sampleRate: Int
+    ): Boolean {
+        if (anchorFrame <= 0L || anchorNanoTime <= 0L || sampleRate <= 0) return false
+        val readCapturedNs = projectTimestampNs(anchorFrame, anchorNanoTime, readFrames, sampleRate)
+        val impliedBufferMs = (readNowNanoTime - readCapturedNs) / 1_000_000.0
+        return impliedBufferMs in -15.0..250.0
+    }
+
+    fun isSaneTrackTimestamp(
+        anchorFrame: Long,
+        anchorNanoTime: Long,
+        writtenFrames: Long,
+        writeNowNanoTime: Long,
+        sampleRate: Int
+    ): Boolean {
+        if (anchorFrame <= 0L || anchorNanoTime <= 0L || sampleRate <= 0) return false
+        val writtenPlayNs = projectTimestampNs(anchorFrame, anchorNanoTime, writtenFrames, sampleRate)
+        val leadMs = (writtenPlayNs - writeNowNanoTime) / 1_000_000.0
+        return leadMs in -60.0..400.0
+    }
+
+    fun isAdvancingTimestamp(
+        prevFrame: Long,
+        prevNanoTime: Long,
+        curFrame: Long,
+        curNanoTime: Long,
+        sampleRate: Int
+    ): Boolean {
+        if (sampleRate <= 0 || curFrame <= prevFrame || curNanoTime <= prevNanoTime) return false
+        val dtSec = (curNanoTime - prevNanoTime).toDouble() / 1_000_000_000.0
+        if (dtSec < 0.015) return false
+        val impliedRate = (curFrame - prevFrame).toDouble() / dtSec
+        return impliedRate in (sampleRate * 0.85)..(sampleRate * 1.15)
+    }
+
     fun computeSuggestedOffsetMs(
         measuredTotalMs: Long,
         baselineLocalPlusProtocolMs: Long
     ): Long {
         return (measuredTotalMs - baselineLocalPlusProtocolMs)
             .coerceIn(MIN_CALIBRATION_OFFSET_MS, MAX_CALIBRATION_OFFSET_MS)
+    }
+
+    private fun applyBandpassSpectrum(re: DoubleArray, im: DoubleArray, sampleRate: Int) {
+        val n = re.size
+        val half = n / 2
+        val binHz = sampleRate.toDouble() / n.toDouble()
+        val lowStop = (BANDPASS_LOW_HZ - BANDPASS_TAPER_HZ).coerceAtLeast(0.0)
+        val highStop = (BANDPASS_HIGH_HZ + BANDPASS_TAPER_HZ).coerceAtMost(sampleRate * 0.5)
+
+        re[0] = 0.0
+        im[0] = 0.0
+        re[half] = 0.0
+        im[half] = 0.0
+
+        for (k in 1 until half) {
+            val f = k * binHz
+            val gain = when {
+                f <= lowStop || f >= highStop -> 0.0
+                f < BANDPASS_LOW_HZ -> {
+                    val u = (f - lowStop) / (BANDPASS_LOW_HZ - lowStop)
+                    0.5 * (1.0 - cos(PI * u))
+                }
+                f > BANDPASS_HIGH_HZ -> {
+                    val u = (f - BANDPASS_HIGH_HZ) / (highStop - BANDPASS_HIGH_HZ)
+                    0.5 * (1.0 + cos(PI * u))
+                }
+                else -> 1.0
+            }
+            if (gain != 1.0) {
+                re[k] *= gain
+                im[k] *= gain
+                val mirror = n - k
+                re[mirror] *= gain
+                im[mirror] *= gain
+            }
+        }
+    }
+
+    private fun approximateMedian(values: DoubleArray): Double {
+        if (values.isEmpty()) return 0.0
+        val step = (values.size / 1024).coerceAtLeast(1)
+        val count = (values.size + step - 1) / step
+        val sample = DoubleArray(count)
+        var dst = 0
+        var i = 0
+        while (i < values.size && dst < count) {
+            sample[dst++] = values[i]
+            i += step
+        }
+        sample.sort(0, dst)
+        val mid = dst / 2
+        return if (dst % 2 == 1) sample[mid] else 0.5 * (sample[mid - 1] + sample[mid])
     }
 
     private fun nextPow2(n: Int): Int {
@@ -254,11 +450,28 @@ object AcousticCalibratorMath {
 
 class AcousticCalibrator {
 
+    data class BaselineSnapshot(
+        val protocolLatencyMs: Long,
+        val localPipeLatencyMs: Long,
+        val realSubmixMs: Long
+    ) {
+        val timestampBaselineMs: Long
+            get() = (protocolLatencyMs + localPipeLatencyMs).coerceAtLeast(0L)
+
+        val outputBaselineMs: Long
+            get() = (realSubmixMs + protocolLatencyMs + localPipeLatencyMs).coerceAtLeast(0L)
+    }
+
     data class Result(
         val success: Boolean,
         val measuredTotalMs: Long,
         val suggestedOffsetMs: Long,
-        val message: String
+        val message: String,
+        val measuredSubmixDeltaMs: Long? = null,
+        val timingMode: String = "",
+        val inlierCount: Int = 0,
+        val totalChirps: Int = CHIRP_COUNT,
+        val spreadMs: Double = 0.0
     )
 
     private val running = AtomicBoolean(false)
@@ -275,7 +488,7 @@ class AcousticCalibrator {
     }
 
     fun run(
-        baselineLocalPlusProtocolMs: Long,
+        baselineProvider: () -> BaselineSnapshot,
         onProgress: (String) -> Unit,
         onResult: (Result) -> Unit
     ) {
@@ -286,7 +499,7 @@ class AcousticCalibrator {
         cancelled.set(false)
         val thread = Thread({
             val result = try {
-                executeCalibration(baselineLocalPlusProtocolMs, onProgress)
+                executeCalibration(baselineProvider, onProgress)
             } catch (_: InterruptedException) {
                 Result(false, 0L, 0L, "校准已取消")
             } catch (se: SecurityException) {
@@ -306,7 +519,7 @@ class AcousticCalibrator {
     }
 
     private fun executeCalibration(
-        baselineLocalPlusProtocolMs: Long,
+        baselineProvider: () -> BaselineSnapshot,
         onProgress: (String) -> Unit
     ): Result {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -317,16 +530,31 @@ class AcousticCalibrator {
             f0 = AcousticCalibratorMath.DEFAULT_F0_HZ,
             f1 = AcousticCalibratorMath.DEFAULT_F1_HZ
         )
-        val chirpPcm = ShortArray(chirp.size) { i ->
-            (chirp[i] * CHIRP_AMPLITUDE * Short.MAX_VALUE).roundToInt()
+        val chirpStereoPcm = ShortArray(chirp.size * 2)
+        for (i in chirp.indices) {
+            val s = (chirp[i] * CHIRP_AMPLITUDE * Short.MAX_VALUE).roundToInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 .toShort()
+            chirpStereoPcm[i * 2] = s
+            chirpStereoPcm[i * 2 + 1] = s
+        }
+        // Ultra-quiet ±12 LSB (-68 dBFS) stereo background is inaudible yet survives AudioFlinger
+        // float32 multi-track mixing & resampling, keeping RaopSender in true video-playback steady state.
+        val ditherChunk = ShortArray(STREAM_CHUNK_FRAMES * 2)
+        for (f in 0 until STREAM_CHUNK_FRAMES) {
+            val v: Short = when (f and 3) {
+                0 -> 12
+                2 -> -12
+                else -> 0
+            }
+            ditherChunk[f * 2] = v
+            ditherChunk[f * 2 + 1] = v
         }
 
         val record = createAudioRecord(sampleRate)
             ?: return Result(false, 0L, 0L, "无法初始化麦克风录音（请确认录音权限且未被占用）")
 
-        val track = createAudioTrack(sampleRate, chirpPcm.size)
+        val track = createAudioTrack(sampleRate)
         if (track == null) {
             runCatching { record.release() }
             return Result(false, 0L, 0L, "无法初始化测试音轨")
@@ -337,19 +565,73 @@ class AcousticCalibrator {
         val capturedCount = AtomicInteger(0)
         val recordStop = AtomicBoolean(false)
 
+        val recTsIntercepts = ArrayList<Long>(64)
+        val recFallbackIntercepts = ArrayList<Long>(128)
+        val recClockLock = Any()
+
         val captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val buf = ShortArray(512)
+            val buf = ShortArray(REC_READ_SAMPLES)
+            val recTs = AudioTimestamp()
             var offset = 0
+            var readTicks = 0
+            var prevValidFrame = -1L
+            var prevValidNano = -1L
+            val warmupSamples = (sampleRate * 200) / 1000
+
             while (!recordStop.get() && !cancelled.get() && offset < totalCaptureSamples) {
                 val n = record.read(buf, 0, minOf(buf.size, totalCaptureSamples - offset))
                 if (n > 0) {
+                    val readNowNs = System.nanoTime()
                     val scale = 1.0f / 32768.0f
                     for (i in 0 until n) {
                         recorded[offset + i] = buf[i] * scale
                     }
                     offset += n
                     capturedCount.set(offset)
+                    readTicks++
+
+                    if (offset >= warmupSamples && (readTicks % 6 == 0)) {
+                        val fallbackIntercept = AcousticCalibratorMath.computeInterceptNs(
+                            offset.toLong(),
+                            readNowNs,
+                            sampleRate
+                        )
+                        val tsOk = runCatching {
+                            record.getTimestamp(recTs, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
+                        }.getOrDefault(false)
+
+                        synchronized(recClockLock) {
+                            recFallbackIntercepts.add(fallbackIntercept)
+                            if (tsOk && AcousticCalibratorMath.isSaneRecordTimestamp(
+                                    recTs.framePosition,
+                                    recTs.nanoTime,
+                                    offset.toLong(),
+                                    readNowNs,
+                                    sampleRate
+                                )
+                            ) {
+                                if (prevValidFrame > 0L && AcousticCalibratorMath.isAdvancingTimestamp(
+                                        prevValidFrame,
+                                        prevValidNano,
+                                        recTs.framePosition,
+                                        recTs.nanoTime,
+                                        sampleRate
+                                    )
+                                ) {
+                                    recTsIntercepts.add(
+                                        AcousticCalibratorMath.computeInterceptNs(
+                                            recTs.framePosition,
+                                            recTs.nanoTime,
+                                            sampleRate
+                                        )
+                                    )
+                                }
+                                prevValidFrame = recTs.framePosition
+                                prevValidNano = recTs.nanoTime
+                            }
+                        }
+                    }
                 } else if (n < 0) {
                     break
                 }
@@ -358,94 +640,260 @@ class AcousticCalibrator {
             isDaemon = true
         }
 
-        val emitSampleIndices = IntArray(CHIRP_COUNT) { -1 }
+        val chirpStartFrames = LongArray(CHIRP_COUNT) { -1L }
+        val playTsIntercepts = ArrayList<Long>(64)
+        val playHeadIntercepts = ArrayList<Long>(128)
+        val submixDeltaSamples = ArrayList<Double>(64)
+        val liveTimestampBaselines = ArrayList<Double>(CHIRP_COUNT * 2)
+        val liveOutputBaselines = ArrayList<Double>(CHIRP_COUNT * 2)
+
         try {
-            onProgress("正在初始化麦克风与测试脉冲...")
+            onProgress("正在预热音频时钟与麦克风...")
             record.startRecording()
             captureThread.start()
             track.play()
 
-            // Warm up AudioRecord & r_submix, then let AudioTrack drain empty so each chirp
-            // starts immediately without AudioTrack client-buffer queuing bias.
-            val leadIn = ShortArray((sampleRate * 80) / 1000)
-            track.write(leadIn, 0, leadIn.size)
-            sleepCancellable(250L)
+            val playTs = AudioTimestamp()
+            var totalWrittenFrames = 0L
+            var prevTrackTsFrame = -1L
+            var prevTrackTsNano = -1L
+            var chunkTick = 0
 
-            val windowSamples = ((WINDOW_MS.toLong() * sampleRate) / 1000L).toInt()
-            val tailSilence = ShortArray((sampleRate * 40) / 1000)
+            fun samplePlayClock() {
+                if (totalWrittenFrames < (sampleRate * 200L) / 1000L) return
+                val nowNs = System.nanoTime()
+                val headPos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                if (headPos > 0L && headPos <= totalWrittenFrames + sampleRate) {
+                    // playbackHeadPosition steps once per ~23.22ms HAL period while nowNs runs
+                    // continuously, biasing raw (nowNs - headPos/sr) +11.6ms late on average.
+                    val unbiasedHeadIntercept = AcousticCalibratorMath.computeInterceptNs(
+                        headPos,
+                        nowNs,
+                        sampleRate
+                    ) - HEAD_POS_HALF_PERIOD_NS
+                    playHeadIntercepts.add(unbiasedHeadIntercept)
+                }
+                val gotTs = runCatching { track.getTimestamp(playTs) }.getOrDefault(false)
+                if (gotTs && AcousticCalibratorMath.isSaneTrackTimestamp(
+                        playTs.framePosition,
+                        playTs.nanoTime,
+                        totalWrittenFrames,
+                        nowNs,
+                        sampleRate
+                    )
+                ) {
+                    if (prevTrackTsFrame > 0L && AcousticCalibratorMath.isAdvancingTimestamp(
+                            prevTrackTsFrame,
+                            prevTrackTsNano,
+                            playTs.framePosition,
+                            playTs.nanoTime,
+                            sampleRate
+                        )
+                    ) {
+                        val tsIntercept = AcousticCalibratorMath.computeInterceptNs(
+                            playTs.framePosition,
+                            playTs.nanoTime,
+                            sampleRate
+                        )
+                        playTsIntercepts.add(tsIntercept)
+                        if (headPos > 0L && headPos <= totalWrittenFrames + sampleRate) {
+                            val unbiasedHeadIntercept = AcousticCalibratorMath.computeInterceptNs(
+                                headPos,
+                                nowNs,
+                                sampleRate
+                            ) - HEAD_POS_HALF_PERIOD_NS
+                            val deltaMs = (tsIntercept - unbiasedHeadIntercept) / 1_000_000.0
+                            if (deltaMs in -40.0..120.0) {
+                                submixDeltaSamples.add(deltaMs)
+                            }
+                        }
+                    }
+                    prevTrackTsFrame = playTs.framePosition
+                    prevTrackTsNano = playTs.nanoTime
+                }
+            }
 
+            fun writeBlockingPcm(stereoPcm: ShortArray): Boolean {
+                var off = 0
+                while (off < stereoPcm.size) {
+                    if (cancelled.get()) return false
+                    val written = track.write(stereoPcm, off, stereoPcm.size - off, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) return false
+                    off += written
+                    totalWrittenFrames += written / 2
+                }
+                return true
+            }
+
+            fun streamDitherMs(durationMs: Int): Boolean {
+                val chunks = (durationMs + STREAM_CHUNK_MS - 1) / STREAM_CHUNK_MS
+                for (c in 0 until chunks) {
+                    if (!writeBlockingPcm(ditherChunk)) return false
+                    chunkTick++
+                    if (chunkTick % 5 == 0) {
+                        samplePlayClock()
+                    }
+                }
+                return true
+            }
+
+            // 1. Warm up AudioTrack, r_submix, RaopSender ring, and AudioRecord timestamps
+            if (!streamDitherMs(WARMUP_MS)) {
+                return Result(false, 0L, 0L, "校准已取消")
+            }
+
+            // 2. Emit CHIRP_COUNT chirps inside the continuous stream
+            val gapAfterChirpMs = CHIRP_INTERVAL_MS - AcousticCalibratorMath.DEFAULT_CHIRP_DURATION_MS
             for (i in 0 until CHIRP_COUNT) {
                 if (cancelled.get()) return Result(false, 0L, 0L, "校准已取消")
                 onProgress("正在发送测试脉冲 ${i + 1}/$CHIRP_COUNT...")
-                emitSampleIndices[i] = capturedCount.get()
-                track.write(chirpPcm, 0, chirpPcm.size)
-                track.write(tailSilence, 0, tailSilence.size)
-                if (i < CHIRP_COUNT - 1) {
-                    // 950ms spacing prevents aliasing across the full 50..900ms search window
-                    // and lets AudioTrack drain empty before the next chirp.
-                    sleepCancellable(WINDOW_MS.toLong())
+                val snap = baselineProvider()
+                liveTimestampBaselines.add(snap.timestampBaselineMs.toDouble())
+                liveOutputBaselines.add(snap.outputBaselineMs.toDouble())
+
+                chirpStartFrames[i] = totalWrittenFrames
+                if (!writeBlockingPcm(chirpStereoPcm)) {
+                    return Result(false, 0L, 0L, "校准已取消")
+                }
+                samplePlayClock()
+
+                val waitMs = if (i < CHIRP_COUNT - 1) gapAfterChirpMs else TAIL_STREAM_MS
+                if (!streamDitherMs(waitMs)) {
+                    return Result(false, 0L, 0L, "校准已取消")
                 }
             }
 
-            // Wait for the final chirp to arrive at the microphone
-            val lastEmit = emitSampleIndices[CHIRP_COUNT - 1]
-            val targetEnd = (lastEmit + windowSamples).coerceAtMost(totalCaptureSamples)
-            val deadlineMs = System.currentTimeMillis() + WINDOW_MS + 400L
-            while (!cancelled.get() && capturedCount.get() < targetEnd && System.currentTimeMillis() < deadlineMs) {
-                sleepCancellable(20L)
-            }
-            if (cancelled.get()) return Result(false, 0L, 0L, "校准已取消")
+            onProgress("正在分析带通声学延迟...")
 
-            onProgress("正在分析声学延迟...")
+            val recTsCopy: List<Long>
+            val recFbCopy: List<Long>
+            synchronized(recClockLock) {
+                recTsCopy = recTsIntercepts.toList()
+                recFbCopy = recFallbackIntercepts.toList()
+            }
+
+            val useTrackTimestamp = playTsIntercepts.size >= MIN_CLOCK_ANCHORS
+            val playInterceptNs = if (useTrackTimestamp) {
+                AcousticCalibratorMath.medianLong(playTsIntercepts)
+            } else {
+                AcousticCalibratorMath.medianLong(playHeadIntercepts)
+            } ?: return Result(false, 0L, 0L, "无法获取稳定的播放时钟锚点，请重试")
+
+            val useRecordTimestamp = recTsCopy.size >= MIN_CLOCK_ANCHORS
+            val recInterceptNs = if (useRecordTimestamp) {
+                AcousticCalibratorMath.medianLong(recTsCopy)
+            } else {
+                AcousticCalibratorMath.medianLong(recFbCopy)
+            } ?: return Result(false, 0L, 0L, "无法获取稳定的麦克风时钟锚点，请重试")
+
+            val micResidualMs = if (useRecordTimestamp) {
+                AcousticCalibratorMath.DEFAULT_MIC_TIMESTAMP_RESIDUAL_MS
+            } else {
+                AcousticCalibratorMath.DEFAULT_MIC_BASELINE_MS
+            }
+
             val finalCount = capturedCount.get()
+            val windowSamples = ((WINDOW_MS.toLong() * sampleRate) / 1000L).toInt()
             val detectedDelays = ArrayList<Double>(CHIRP_COUNT)
+
             for (i in 0 until CHIRP_COUNT) {
-                val start = emitSampleIndices[i]
-                if (start < 0 || start >= finalCount) continue
-                val end = (start + windowSamples).coerceAtMost(finalCount)
-                if (end - start <= chirp.size) continue
-                val slice = recorded.copyOfRange(start, end)
-                val delayMs = AcousticCalibratorMath.findFirstArrivalDelayMs(
+                val chirpFrame = chirpStartFrames[i]
+                if (chirpFrame < 0L) continue
+                val playRefNs = AcousticCalibratorMath.projectTimestampNs(
+                    anchorFrame = 0L,
+                    anchorNanoTime = playInterceptNs,
+                    targetFrame = chirpFrame,
+                    sampleRate = sampleRate
+                )
+                val nominalStartSample = (((playRefNs - recInterceptNs).toDouble() * sampleRate.toDouble()) /
+                    1_000_000_000.0).roundToInt()
+                val actualStart = nominalStartSample.coerceAtLeast(0)
+                if (actualStart >= finalCount) continue
+                val actualEnd = (actualStart + windowSamples).coerceAtMost(finalCount)
+                if (actualEnd - actualStart <= chirp.size) continue
+
+                val shiftMs = (((actualStart - nominalStartSample).toLong() * 1000L) / sampleRate.toLong()).toInt()
+                val sliceMinDelayMs = (MIN_DELAY_MS - shiftMs).coerceAtLeast(0)
+                val sliceMaxDelayMs = (MAX_DELAY_MS - shiftMs).coerceAtLeast(sliceMinDelayMs)
+                val slice = recorded.copyOfRange(actualStart, actualEnd)
+                val lagInSliceMs = AcousticCalibratorMath.findFirstArrivalDelayMs(
                     reference = chirp,
                     recorded = slice,
                     sampleRate = sampleRate,
-                    minDelayMs = MIN_DELAY_MS,
-                    maxDelayMs = MAX_DELAY_MS
-                )
-                if (delayMs != null) {
-                    detectedDelays.add(delayMs)
+                    minDelayMs = sliceMinDelayMs,
+                    maxDelayMs = sliceMaxDelayMs
+                ) ?: continue
+
+                val detectedSample = actualStart.toDouble() + (lagInSliceMs * sampleRate.toDouble() / 1000.0)
+                val micArrivalNs = recInterceptNs +
+                    ((detectedSample * 1_000_000_000.0) / sampleRate.toDouble()).roundToLong()
+                val netDelayMs = ((micArrivalNs - playRefNs).toDouble() / 1_000_000.0) - micResidualMs.toDouble()
+                if (netDelayMs in 20.0..MAX_DELAY_MS.toDouble()) {
+                    detectedDelays.add(netDelayMs)
                 }
             }
 
-            if (detectedDelays.size < MIN_VALID_DETECTIONS) {
+            val timingMode = "${if (useTrackTimestamp) "TrackTS" else "HeadPos"}+" +
+                if (useRecordTimestamp) "MicTS" else "MicFB"
+
+            val aggregated = AcousticCalibratorMath.aggregateDetections(detectedDelays)
+            if (aggregated == null) {
+                val samplesSummary = if (detectedDelays.isEmpty()) {
+                    "无有效回波"
+                } else {
+                    detectedDelays.joinToString("/") { "${it.roundToInt()}ms" }
+                }
                 return Result(
                     success = false,
                     measuredTotalMs = 0L,
                     suggestedOffsetMs = 0L,
-                    message = "有效脉冲检测不足 (${detectedDelays.size}/$CHIRP_COUNT)，请保持环境安静并调高音箱音量后重试"
+                    timingMode = timingMode,
+                    message = "有效脉冲不足或结果离散 (${detectedDelays.size}/$CHIRP_COUNT: $samplesSummary)，请保持安静并调高音箱音量后重试"
                 )
             }
 
-            val medianRawMs = AcousticCalibratorMath.median(detectedDelays)
-                ?: return Result(false, 0L, 0L, "无法计算中位数延迟")
-            val measuredTotalMs = (medianRawMs - AcousticCalibratorMath.DEFAULT_MIC_BASELINE_MS)
-                .roundToLong()
-                .coerceAtLeast(0L)
+            val measuredTotalMs = aggregated.medianMs.roundToLong().coerceAtLeast(0L)
+            val measuredSubmixDeltaMs = if (useTrackTimestamp && submixDeltaSamples.size >= MIN_CLOCK_ANCHORS) {
+                AcousticCalibratorMath.median(submixDeltaSamples)
+                    ?.roundToLong()
+                    ?.coerceIn(0L, 80L)
+            } else {
+                null
+            }
+
+            val liveBaselineMs = if (useTrackTimestamp) {
+                AcousticCalibratorMath.median(liveTimestampBaselines)?.roundToLong()
+                    ?: baselineProvider().timestampBaselineMs
+            } else {
+                AcousticCalibratorMath.median(liveOutputBaselines)?.roundToLong()
+                    ?: baselineProvider().outputBaselineMs
+            }
+
             val suggestedOffsetMs = AcousticCalibratorMath.computeSuggestedOffsetMs(
                 measuredTotalMs = measuredTotalMs,
-                baselineLocalPlusProtocolMs = baselineLocalPlusProtocolMs
+                baselineLocalPlusProtocolMs = liveBaselineMs
             )
+
+            val spreadRounded = aggregated.spreadMs.roundToInt()
+            val submixNote = measuredSubmixDeltaMs?.let { ", submixΔ=${it}ms" }.orEmpty()
             return Result(
                 success = true,
                 measuredTotalMs = measuredTotalMs,
                 suggestedOffsetMs = suggestedOffsetMs,
-                message = "实测总声学延迟 ${measuredTotalMs}ms (${detectedDelays.size}/$CHIRP_COUNT 有效)，建议微调 ${formatSignedMs(suggestedOffsetMs)}"
+                measuredSubmixDeltaMs = measuredSubmixDeltaMs,
+                timingMode = timingMode,
+                inlierCount = aggregated.inlierCount,
+                totalChirps = CHIRP_COUNT,
+                spreadMs = aggregated.spreadMs,
+                message = "实测延迟 ${measuredTotalMs}ms (${aggregated.inlierCount}/$CHIRP_COUNT 一致, 离散 ${spreadRounded}ms, $timingMode$submixNote)，基线 ${liveBaselineMs}ms -> 微调 ${formatSignedMs(suggestedOffsetMs)}"
             )
         } finally {
             recordStop.set(true)
             runCatching { record.stop() }
             runCatching { captureThread.join(500L) }
             runCatching { record.release() }
+            runCatching { track.pause() }
+            runCatching { track.flush() }
             runCatching { track.stop() }
             runCatching { track.release() }
         }
@@ -485,21 +933,22 @@ class AcousticCalibrator {
         return null
     }
 
-    private fun createAudioTrack(sampleRate: Int, chirpSamples: Int): AudioTrack? {
+    private fun createAudioTrack(sampleRate: Int): AudioTrack? {
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) return null
-        val bufBytes = maxOf(minBuf, chirpSamples * 4)
+        val targetBytes = (sampleRate / 10) * 4 // ~100ms steady stereo stream buffer
+        val bufBytes = maxOf(minBuf, targetBytes)
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         val format = AudioFormat.Builder()
             .setSampleRate(sampleRate)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
         val track = runCatching {
@@ -519,25 +968,22 @@ class AcousticCalibrator {
         }
     }
 
-    private fun sleepCancellable(ms: Long) {
-        val end = System.currentTimeMillis() + ms
-        while (!cancelled.get()) {
-            val rem = end - System.currentTimeMillis()
-            if (rem <= 0L) return
-            Thread.sleep(minOf(rem, 25L))
-        }
-        throw InterruptedException("Cancelled")
-    }
-
     private fun formatSignedMs(ms: Long): String = if (ms >= 0L) "+${ms}ms" else "${ms}ms"
 
     companion object {
         private const val CHIRP_COUNT = 5
-        private const val CHIRP_AMPLITUDE = 0.65f
+        private const val CHIRP_AMPLITUDE = 0.70f
+        private const val STREAM_CHUNK_MS = 10
+        private const val STREAM_CHUNK_FRAMES = (AcousticCalibratorMath.SAMPLE_RATE * STREAM_CHUNK_MS) / 1000 // 441
+        private const val REC_READ_SAMPLES = 256
+        private const val WARMUP_MS = 550
+        private const val CHIRP_INTERVAL_MS = 1100
+        private const val TAIL_STREAM_MS = 1450
+        private const val WINDOW_MS = 1050
         private const val MIN_DELAY_MS = 50
-        private const val MAX_DELAY_MS = 900
-        private const val WINDOW_MS = 950
-        private const val TOTAL_CAPTURE_MS = 250 + (CHIRP_COUNT * WINDOW_MS) + 600
-        private const val MIN_VALID_DETECTIONS = 2
+        private const val MAX_DELAY_MS = 950
+        private const val MIN_CLOCK_ANCHORS = 3
+        private const val HEAD_POS_HALF_PERIOD_NS = 11_610_000L // ~0.5 * 1024 / 44100s
+        private const val TOTAL_CAPTURE_MS = WARMUP_MS + (CHIRP_COUNT * CHIRP_INTERVAL_MS) + 1200
     }
 }

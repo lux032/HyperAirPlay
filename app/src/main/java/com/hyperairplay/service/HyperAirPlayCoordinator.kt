@@ -140,12 +140,16 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
 
     val engine: AirPlayNativeEngine = AirPlayNativeEngine(
         onSnapshotChanged = { snap -> handleEngineSnapshot(snap) },
-        onLog = { line -> log(line) }
+        onLog = { line -> log(line) },
+        onNativeFlushHint = { triggerFlushIfStreaming("ZygiskNative") }
     )
 
     init {
+        val savedSubmixMs = prefs.getLong(KEY_REAL_SUBMIX_MS, AirPlayMath.DEFAULT_REALTIME_SUBMIX_MS)
+        LatencySyncState.updateRealSubmixMs(savedSubmixMs)
         loadCalibrationForDevice(null)
         registerAudioFlushReceiver()
+        engine.startNativeFlushListener()
 
         registry.addListener(object : AirPlayDeviceRegistry.Listener {
             override fun onDevicesChanged(
@@ -181,7 +185,7 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
 
     fun getCompatibleDevices(): List<AirPlayDevice> = registry.getCompatibleDevices()
 
-    fun isRtspFlushEnabled(): Boolean = prefs.getBoolean(KEY_RTSP_FLUSH_ENABLED, false)
+    fun isRtspFlushEnabled(): Boolean = prefs.getBoolean(KEY_RTSP_FLUSH_ENABLED, true)
 
     fun setRtspFlushEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_RTSP_FLUSH_ENABLED, enabled).apply()
@@ -218,6 +222,33 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
         notifyUi()
     }
 
+    fun setRealSubmixMs(submixMs: Long) {
+        val snap = LatencySyncState.updateRealSubmixMs(submixMs)
+        prefs.edit().putLong(KEY_REAL_SUBMIX_MS, snap.realSubmixMs).apply()
+        publishLatencySyncIfChanged()
+        log(
+            "[AvSync] realSubmixMs=${snap.realSubmixMs}ms -> " +
+                "ts=${snap.timestampOffsetMs}ms out=${snap.outputLatencyMs}ms"
+        )
+        notifyUi()
+    }
+
+    fun applyCalibrationResult(offsetMs: Long, realSubmixMs: Long?) {
+        val snap = LatencySyncState.updateCalibration(offsetMs = offsetMs, realSubmixMs = realSubmixMs)
+        val deviceId = engine.snapshot.device?.id
+        val editor = prefs.edit().putLong(calibrationPrefKey(deviceId), snap.calibrationOffsetMs)
+        if (realSubmixMs != null) {
+            editor.putLong(KEY_REAL_SUBMIX_MS, snap.realSubmixMs)
+        }
+        editor.apply()
+        publishLatencySyncIfChanged()
+        log(
+            "[AvSync] calibration(${getCalibrationDeviceLabel()})=${snap.calibrationOffsetMs}ms, " +
+                "realSubmix=${snap.realSubmixMs}ms -> ts=${snap.timestampOffsetMs}ms out=${snap.outputLatencyMs}ms"
+        )
+        notifyUi()
+    }
+
     fun runAcousticCalibration(
         onProgress: (String) -> Unit,
         onResult: (AcousticCalibrator.Result) -> Unit
@@ -227,21 +258,28 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
             return
         }
         val syncSnap = LatencySyncState.get()
-        // Total path measured by chirp = realSubmix + localPipe + protocol + speakerDSP (+ micBaseline subtracted inside calibrator)
-        val baselineLocalPlusProtocolMs = (syncSnap.outputLatencyMs - syncSnap.calibrationOffsetMs).coerceAtLeast(0L)
         log(
             "[Calib] Starting acoustic calibration for ${getCalibrationDeviceLabel()} " +
-                "(baseline=${baselineLocalPlusProtocolMs}ms, proto=${syncSnap.protocolLatencyMs}ms, " +
-                "local=${syncSnap.localPipeLatencyMs}ms, submix=${syncSnap.realSubmixMs}ms)"
+                "(proto=${syncSnap.protocolLatencyMs}ms, local=${syncSnap.localPipeLatencyMs}ms, " +
+                "submix=${syncSnap.realSubmixMs}ms, curCal=${syncSnap.calibrationOffsetMs}ms)"
         )
         acousticCalibrator.run(
-            baselineLocalPlusProtocolMs = baselineLocalPlusProtocolMs,
+            baselineProvider = {
+                val live = LatencySyncState.get()
+                val eng = engine.snapshot
+                val rawLocalMs = if (eng.hasReceivedTelemetry) eng.localPipeLatencyMs else live.localPipeLatencyMs
+                AcousticCalibrator.BaselineSnapshot(
+                    protocolLatencyMs = live.protocolLatencyMs,
+                    localPipeLatencyMs = rawLocalMs,
+                    realSubmixMs = live.realSubmixMs
+                )
+            },
             onProgress = { msg ->
                 mainHandler.post { onProgress(msg) }
             },
             onResult = { res ->
                 if (res.success) {
-                    setCalibrationOffsetMs(res.suggestedOffsetMs)
+                    applyCalibrationResult(res.suggestedOffsetMs, res.measuredSubmixDeltaMs)
                     log("[Calib] Auto-applied calibration: ${res.message}")
                 } else {
                     log("[Calib] Calibration ended without update: ${res.message}")
@@ -349,7 +387,6 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
     private fun triggerFlushIfStreaming(source: String, allowRtspFlush: Boolean = true) {
         if (engine.snapshot.state != EngineState.STREAMING) return
         if (acousticCalibrator.isRunning()) return
-        if (!isRtspFlushEnabled()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastFlushTriggerMs < FLUSH_DEBOUNCE_MS) return
         lastFlushTriggerMs = now
@@ -435,7 +472,13 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
 
         val isActive = snap.state == EngineState.STREAMING
         val localPipeMs = if (isActive) {
-            updateLocalPipeEma(snap.localPipeLatencyMs)
+            if (snap.hasReceivedTelemetry) {
+                updateLocalPipeEma(snap.localPipeLatencyMs)
+            } else if (snap.isPipeSession) {
+                INITIAL_PIPE_LOCAL_LATENCY_MS
+            } else {
+                AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS
+            }
         } else {
             resetLocalPipeEma()
             AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS
@@ -570,6 +613,37 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
         if (key != lastPublishedSyncKey) {
             lastPublishedSyncKey = key
             LatencySyncProvider.notifyUpdated(appContext)
+            broadcastLatencySyncToBridge(snap.active, snap.timestampOffsetMs, snap.outputLatencyMs, snap.streamMode)
+            engine.publishSyncStateToNative(snap.active, snap.timestampOffsetMs, snap.outputLatencyMs)
+        }
+    }
+
+    private fun broadcastLatencySyncToBridge(
+        active: Boolean,
+        timestampOffsetMs: Long,
+        outputLatencyMs: Long,
+        streamMode: String
+    ) {
+        synchronized(bridgeBroadcastLock) {
+            runCatching {
+                val count = bridgeCallbacks.beginBroadcast()
+                try {
+                    for (i in 0 until count) {
+                        runCatching {
+                            bridgeCallbacks.getBroadcastItem(i).onLatencySyncChanged(
+                                active,
+                                timestampOffsetMs,
+                                outputLatencyMs,
+                                streamMode
+                            )
+                        }
+                    }
+                } finally {
+                    bridgeCallbacks.finishBroadcast()
+                }
+            }.onFailure {
+                log("[Bridge] broadcastLatencySync failed: ${it.message}")
+            }
         }
     }
 
@@ -650,10 +724,12 @@ class HyperAirPlayCoordinator private constructor(private val appContext: Contex
         private const val PREFS_NAME = "hyper_airplay_prefs"
         private const val KEY_CALIBRATION_OFFSET_MS = "av_sync_calibration_offset_ms"
         private const val KEY_CALIBRATION_DEVICE_PREFIX = "av_sync_cal_"
+        private const val KEY_REAL_SUBMIX_MS = "av_sync_real_submix_ms"
         private const val KEY_RTSP_FLUSH_ENABLED = "rtsp_flush_enabled"
         private const val KEY_TARGET_LATENCY_MS = "target_latency_ms"
-        private const val LOCAL_PIPE_EMA_ALPHA = 0.30
-        private const val LOCAL_PIPE_HYSTERESIS_MS = 10L
+        private const val LOCAL_PIPE_EMA_ALPHA = 0.50
+        private const val LOCAL_PIPE_HYSTERESIS_MS = 3L
+        private const val INITIAL_PIPE_LOCAL_LATENCY_MS = 36L
         private const val FLUSH_DEBOUNCE_MS = 400L
         private const val MIN_PLAY_DURATION_FOR_FLUSH_MS = 500L
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"

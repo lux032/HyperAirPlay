@@ -1,6 +1,7 @@
 package com.hyperairplay.sync
 
 import com.hyperairplay.engine.AirPlayMath
+import java.util.concurrent.atomic.AtomicReference
 
 data class LatencySyncSnapshot(
     val active: Boolean = false,
@@ -34,37 +35,64 @@ data class LatencySyncSnapshot(
 object LatencySyncState {
     const val MIN_CALIBRATION_OFFSET_MS = -250L
     const val MAX_CALIBRATION_OFFSET_MS = 400L
+    const val MIN_REAL_SUBMIX_MS = 0L
+    const val MAX_REAL_SUBMIX_MS = 80L
 
-    @Volatile
-    private var current = LatencySyncSnapshot()
+    private val currentRef = AtomicReference(LatencySyncSnapshot())
 
-    fun get(): LatencySyncSnapshot = current
+    fun get(): LatencySyncSnapshot = currentRef.get()
 
     fun updateSession(
         active: Boolean,
         streamMode: String,
         protocolLatencyMs: Long,
-        localPipeLatencyMs: Long = current.localPipeLatencyMs
+        localPipeLatencyMs: Long? = null
     ): LatencySyncSnapshot {
-        val next = current.copy(
-            active = active,
-            streamMode = if (active) streamMode else "IDLE",
-            protocolLatencyMs = if (active) protocolLatencyMs.coerceAtLeast(0L) else 0L,
-            localPipeLatencyMs = if (active) {
-                localPipeLatencyMs.coerceAtLeast(0L)
-            } else {
-                AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS
+        return currentRef.updateAndGet { cur ->
+            val resolvedLocal = when {
+                !active -> AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS
+                localPipeLatencyMs != null -> localPipeLatencyMs.coerceAtLeast(0L)
+                else -> cur.localPipeLatencyMs
             }
-        )
-        current = next
-        return next
+            cur.copy(
+                active = active,
+                streamMode = if (active) streamMode else "IDLE",
+                protocolLatencyMs = if (active) protocolLatencyMs.coerceAtLeast(0L) else 0L,
+                localPipeLatencyMs = resolvedLocal
+            )
+        }
     }
 
     fun updateCalibrationOffsetMs(offsetMs: Long): LatencySyncSnapshot {
         val clamped = offsetMs.coerceIn(MIN_CALIBRATION_OFFSET_MS, MAX_CALIBRATION_OFFSET_MS)
-        val next = current.copy(calibrationOffsetMs = clamped)
-        current = next
-        return next
+        return currentRef.updateAndGet { cur ->
+            cur.copy(calibrationOffsetMs = clamped)
+        }
+    }
+
+    fun updateRealSubmixMs(submixMs: Long): LatencySyncSnapshot {
+        val clamped = submixMs.coerceIn(MIN_REAL_SUBMIX_MS, MAX_REAL_SUBMIX_MS)
+        return currentRef.updateAndGet { cur ->
+            cur.copy(realSubmixMs = clamped)
+        }
+    }
+
+    /**
+     * Atomically updates calibration offset and optional measured realSubmixMs so 1Hz telemetry
+     * cannot overwrite calibration or emit split intermediate states.
+     */
+    fun updateCalibration(
+        offsetMs: Long,
+        realSubmixMs: Long? = null
+    ): LatencySyncSnapshot {
+        val clampedOffset = offsetMs.coerceIn(MIN_CALIBRATION_OFFSET_MS, MAX_CALIBRATION_OFFSET_MS)
+        val clampedSubmix = realSubmixMs?.coerceIn(MIN_REAL_SUBMIX_MS, MAX_REAL_SUBMIX_MS)
+        return currentRef.updateAndGet { cur ->
+            cur.copy(
+                calibrationOffsetMs = clampedOffset,
+                realSubmixMs = clampedSubmix ?: cur.realSubmixMs
+            )
+        }
     }
 
     fun resetSession(): LatencySyncSnapshot =

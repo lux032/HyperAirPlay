@@ -106,11 +106,11 @@ constexpr int      kPayloadBytes    = kFramesPerPacket * kChannels * 2;
 constexpr int      kBacklogSize     = 1024;         // power of two
 constexpr int      kPacerMs         = 8;            // ~ 1 packet/tick
 constexpr int      kMaxPacketsPerTick = 6;          // smooth catch-up cap (avoids Wi-Fi TX bursts)
-constexpr size_t   kPrimeTargetFrames = size_t(kFramesPerPacket) * 3;  // ~24ms initial cushion
-constexpr int      kMaxPrimePackets   = 8;                             // ~64ms max priming wait
-constexpr size_t   kSilentKeepFrames  = size_t(kFramesPerPacket) * 3;  // ~24ms cushion during silence
-constexpr size_t   kTrimTriggerFrames = size_t(kFramesPerPacket) * 14; // ~112ms hard overflow cap
-constexpr size_t   kTrimTargetFrames  = size_t(kFramesPerPacket) * 5;  // ~40ms steady target after trim
+constexpr size_t   kPrimeTargetFrames = size_t(kFramesPerPacket) * 2;  // ~16ms initial cushion
+constexpr int      kMaxPrimePackets   = 6;                             // ~48ms max priming wait
+constexpr size_t   kSilentKeepFrames  = size_t(kFramesPerPacket) * 1;  // ~8ms cushion during silence (snappy attack)
+constexpr size_t   kTrimTriggerFrames = size_t(kFramesPerPacket) * 12; // ~96ms hard overflow cap
+constexpr size_t   kTrimTargetFrames  = size_t(kFramesPerPacket) * 3;  // ~24ms steady target after trim
 constexpr size_t   kCrossfadeFrames   = 64;                            // ~1.45ms click-free ramp/crossfade
 constexpr int      kHandshakeTimeoutMs = 10000;
 constexpr int      kFlushTimeoutMs     = 3000;      // mid-stream FLUSH 200 OK watchdog
@@ -350,6 +350,14 @@ void RaopSender::setClock(std::function<Clock::time_point()> clock) {
     clock_ = clock ? std::move(clock) : std::function<Clock::time_point()>([] { return Clock::now(); });
 }
 
+double RaopSender::smoothedBufferedFrames() const {
+    if (ringFillEmaInit_ && consecutiveSilentPkts_ < 10) {
+        return ringFillEmaFrames_;
+    }
+    const size_t ringFrames = ring_ ? (ring_->availableRead() / kChannels) : 0;
+    return double(ringFrames + (inBuf_.size() / kChannels));
+}
+
 void RaopSender::setInputFormat(uint32_t sampleRate) {
     // 0 = no device open yet, assume the WASAPI default like the
     // PcmStreamServer does; the resampler handles any real rate.
@@ -428,6 +436,9 @@ void RaopSender::tick() {
     if (due(syncTimer_) && !awaitingMidStreamFlush_) sendSyncPacket_(false);
     if (pendingStepUpLatency_ > 0 && state_ == State::Streaming && pendingMethods_.empty()) {
         applyLatencyStepUp_(pendingStepUpLatency_);
+    } else if (pendingMidStreamFlush_ && state_ == State::Streaming && pendingMethods_.empty() && !awaitingMidStreamFlush_) {
+        pendingMidStreamFlush_ = false;
+        flushStream(true);
     }
     if (pacer_.active && pacer_.due <= now) {
         onPacerTick_();
@@ -467,8 +478,14 @@ void RaopSender::onPinTimeout_() {
 
 void RaopSender::onFlushTimeout_() {
     if (state_ != State::Streaming || !awaitingMidStreamFlush_) return;
+    warn_("Cast: Mid-stream FLUSH timed out waiting for receiver reply, resuming pacer non-fatally");
     awaitingMidStreamFlush_ = false;
-    fail_("Mid-stream FLUSH timed out waiting for receiver reply");
+    pendingFlushCseq_ = -1;
+    startTs_ = ntp2ts(ntpNow_(), kRaopRate);
+    clockStart_ = now_();
+    sendSyncPacket_(false);
+    pacer_.active = true;
+    pacer_.due = clockStart_;
 }
 
 void RaopSender::onFeedbackTimer_() {
@@ -544,8 +561,11 @@ void RaopSender::start(const std::string& host, uint16_t port, const std::string
     hasSteppedUp_ = false;
     pendingStepUpLatency_ = 0;
     pendingSyncAfterFlush_ = false;
+    pendingMidStreamFlush_ = false;
     awaitingMidStreamFlush_ = false;
     pendingFlushCseq_ = -1;
+    receiverReportedLatency_ = 0;
+    receiverOutputLatencyMs_ = 0;
     lastError_.clear();
     consecutiveSilentPkts_ = 0;
     diagPeakAbs_ = 0;
@@ -1071,6 +1091,9 @@ void RaopSender::onRtspReadyRead_(std::span<const uint8_t> bytes) {
         if (state_ == State::Idle) return;   // fail_ during dispatch
         if (pendingStepUpLatency_ > 0 && state_ == State::Streaming && pendingMethods_.empty()) {
             applyLatencyStepUp_(pendingStepUpLatency_);
+        } else if (pendingMidStreamFlush_ && state_ == State::Streaming && pendingMethods_.empty() && !awaitingMidStreamFlush_) {
+            pendingMidStreamFlush_ = false;
+            flushStream(true);
         }
     }
 }
@@ -1139,10 +1162,15 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
         // packets drive playback. Only a handshake-phase (pre-Streaming)
         // failure aborts the session.
         if (state_ == State::Streaming && method == "FLUSH" && awaitingMidStreamFlush_) {
+            warn_("Cast: Device refused mid-stream FLUSH ({}), resuming pacer non-fatally", code);
             awaitingMidStreamFlush_ = false;
             pendingFlushCseq_ = -1;
             disarm_(flushTimeout_);
-            fail_(raopFormat("Device refused mid-stream FLUSH ({})", code));
+            startTs_ = ntp2ts(ntpNow_(), kRaopRate);
+            clockStart_ = now_();
+            sendSyncPacket_(false);
+            pacer_.active = true;
+            pacer_.due = clockStart_;
             return;
         }
         if (state_ == State::Streaming && (method == "RECORD" || method == "FLUSH")) {
@@ -1222,12 +1250,8 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
                 cseqOk = parsedOk && (rxCseq == expectedCseq);
             }
             if (code != 200 || !cseqOk) {
-                awaitingMidStreamFlush_ = false;
-                pendingFlushCseq_ = -1;
-                disarm_(flushTimeout_);
-                fail_(raopFormat("Unexpected mid-stream FLUSH reply (code={}, cseq='{}', expected={})",
-                                 code, cseqStr, expectedCseq));
-                return;
+                warn_("Cast: Unexpected mid-stream FLUSH reply (code={}, cseq='{}', expected={}), resuming non-fatally",
+                      code, cseqStr, expectedCseq);
             }
             // Resume RTP only AFTER FLUSH 200 OK (Sonos Five mutes if RTP or 0x90 SYNC arrives pre-200).
             awaitingMidStreamFlush_ = false;
@@ -1590,10 +1614,46 @@ void RaopSender::onPairingResponse_(int code, const Headers& headers, const std:
         afterAuthOk_();
         break;
     case PairStage::Ap2Info: {
-        // GET /info acknowledged — log decoded capability plist for diagnostics
+        // GET /info acknowledged — parse audioLatencies (outputLatencyMicros) like native iOS CoreAudio.
         auto root = airplay::bplist::decode(toBytes(body));
         if (root) {
             info_("Cast: AirPlay 2 GET /info plist: {}", formatBplist(*root));
+            if (auto* latArr = root->find("audioLatencies");
+                latArr && latArr->type == airplay::bplist::Value::Type::Arr) {
+                int64_t bestMicros = 0;
+                int bestPriority = 0;
+                for (const auto& item : latArr->arr) {
+                    if (item.type != airplay::bplist::Value::Type::Dict) continue;
+                    const auto* outUs = item.find("outputLatencyMicros");
+                    if (!outUs || outUs->type != airplay::bplist::Value::Type::Int) continue;
+                    const int64_t micros = outUs->i;
+                    if (micros <= 0 || micros > 500000) continue;
+                    const auto* typeVal = item.find("type");
+                    const int64_t streamType = (typeVal && typeVal->type == airplay::bplist::Value::Type::Int)
+                        ? typeVal->i : -1;
+                    const auto* audioTypeVal = item.find("audioType");
+                    const std::string audioType = audioTypeVal ? lowerAscii(audioTypeVal->asStr()) : std::string();
+                    int prio = 0;
+                    if (streamType == 96 && (audioType == "default" || audioType == "media" || audioType.empty())) {
+                        prio = 4;
+                    } else if (streamType == 96) {
+                        prio = 3;
+                    } else if (streamType < 0 && (audioType == "default" || audioType == "media" || audioType.empty())) {
+                        prio = 2;
+                    } else {
+                        prio = 1;
+                    }
+                    if (prio > bestPriority) {
+                        bestPriority = prio;
+                        bestMicros = micros;
+                    }
+                }
+                if (bestMicros > 0) {
+                    receiverOutputLatencyMs_ = uint32_t((bestMicros + 500) / 1000);
+                    info_("Cast: AP2 /info audioLatencies -> receiverOutputLatency={}ms (raw={}us, prio={})",
+                          receiverOutputLatencyMs_, bestMicros, bestPriority);
+                }
+            }
         } else {
             info_("Cast: AirPlay 2 GET /info ok ({} bytes, non-bplist), starting SETUP", body.size());
         }
@@ -2241,13 +2301,17 @@ bool RaopSender::flushStream(bool sendRtspFlush) {
         info_("Cast: Stream local backlog crossfade-trimmed (dropped {} frames, RTSP FLUSH off)", dropped);
         return true;
     }
-    // Check protocol readiness BEFORE discarding local buffers so a skipped
-    // mid-stream RTSP FLUSH (e.g. volume SET_PARAMETER in flight) never causes
-    // an unnecessary local silence gap.
-    if (!airplay2_ || !pendingMethods_.empty() || awaitingMidStreamFlush_) {
-        info_("Cast: Mid-stream RTSP FLUSH skipped (airplay2={}, pending={}, awaiting={})",
-              airplay2_ ? 1 : 0, pendingMethods_.size(), awaitingMidStreamFlush_ ? 1 : 0);
+    if (!airplay2_ || awaitingMidStreamFlush_) {
+        info_("Cast: Mid-stream RTSP FLUSH skipped (airplay2={}, awaiting={})",
+              airplay2_ ? 1 : 0, awaitingMidStreamFlush_ ? 1 : 0);
         return false;
+    }
+    // If another RTSP request (/feedback or SET_PARAMETER volume) is in flight, defer FLUSH
+    // instead of dropping it silently — tick()/onRtspReadyRead_() will fire it immediately on reply.
+    if (!pendingMethods_.empty()) {
+        pendingMidStreamFlush_ = true;
+        info_("Cast: Mid-stream RTSP FLUSH deferred (pending={})", pendingMethods_.size());
+        return true;
     }
     // Consumer-side SPSC-safe drain of queued local audio before RTSP FLUSH.
     const size_t dropped = drainRingToFrames_(0);
@@ -2370,14 +2434,13 @@ void RaopSender::sendAudioPacket_() {
         if (a > pktPeak) pktPeak = a;
     }
     if (pktPeak > diagPeakAbs_) diagPeakAbs_ = pktPeak;
-    if (pktPeak > 0) {
+    if (pktPeak > 2) {
         ++diagNonZeroPkts_;
         consecutiveSilentPkts_ = 0;
     } else {
         ++consecutiveSilentPkts_;
-        // After >200ms (25 * 7.98ms) of exact digital silence, trim only excess
-        // silent chunks while preserving a 24ms jitter cushion so returning audio
-        // never underruns on the attack transient.
+        // After >200ms (25 * 7.98ms) of silence (<=2 LSB noise floor), trim excess silent
+        // chunks down to 1 chunk (~8ms) so returning audio attacks without a 24ms silence tail.
         if (consecutiveSilentPkts_ >= 25) {
             drainSilentRing_();
         }
@@ -2642,17 +2705,17 @@ size_t RaopSender::fillFrames_(int16_t* dst, size_t want) {
             ringFillEmaFrames_ = 0.02 * double(curTotalFrames) + 0.98 * ringFillEmaFrames_;
         }
 
-        // Hysteresis drift controller (imperceptible ±0.15% micro-ASRC):
-        //   - Enter slow (0.9985x) when EMA < 2.5 chunks (~20ms) -> exit back to 1:1 at >= 4.0 chunks (~32ms)
-        //   - Enter fast (1.0015x) when EMA > 6.5 chunks (~52ms) -> exit back to 1:1 at <= 4.5 chunks (~36ms)
-        //   - Inside 20–52ms deadband -> exact 1:1 bit-exact pass-through (zero resampling).
+        // Tightened hysteresis drift controller (imperceptible ±0.15% micro-ASRC):
+        //   - Enter slow (0.9985x) when EMA < 2.0 chunks (~16ms) -> exit back to 1:1 at >= 3.0 chunks (~24ms)
+        //   - Enter fast (1.0015x) when EMA > 4.5 chunks (~36ms) -> exit back to 1:1 at <= 3.2 chunks (~25.5ms)
+        //   - Steady state hugs ~22-28ms instead of drifting up to 52ms.
         if (consecutiveSilentPkts_ < 10) {
             if (driftMode_ == 0) {
-                if (ringFillEmaFrames_ > double(kFramesPerPacket) * 6.5) driftMode_ = 1;
-                else if (ringFillEmaFrames_ < double(kFramesPerPacket) * 2.5 && curTotalFrames >= want) driftMode_ = -1;
-            } else if (driftMode_ > 0 && ringFillEmaFrames_ <= double(kFramesPerPacket) * 4.5) {
+                if (ringFillEmaFrames_ > double(kFramesPerPacket) * 4.5) driftMode_ = 1;
+                else if (ringFillEmaFrames_ < double(kFramesPerPacket) * 2.0 && curTotalFrames >= want) driftMode_ = -1;
+            } else if (driftMode_ > 0 && ringFillEmaFrames_ <= double(kFramesPerPacket) * 3.2) {
                 driftMode_ = 0;
-            } else if (driftMode_ < 0 && ringFillEmaFrames_ >= double(kFramesPerPacket) * 4.0) {
+            } else if (driftMode_ < 0 && ringFillEmaFrames_ >= double(kFramesPerPacket) * 3.0) {
                 driftMode_ = 0;
             }
         } else {

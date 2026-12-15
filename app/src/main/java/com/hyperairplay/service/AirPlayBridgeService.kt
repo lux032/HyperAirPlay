@@ -54,9 +54,18 @@ class AirPlayBridgeService : Service() {
             checkCaller()
             if (callback != null) {
                 coordinator.bridgeCallbacks.register(callback)
-                // Immediately push current compatible list
+                // Immediately push current compatible list and live A/V sync state
                 val list = coordinator.getCompatibleDevices().map { AirPlayDeviceParcel.from(it) }
                 runCatching { callback.onDevicesChanged(list) }
+                val syncSnap = com.hyperairplay.sync.LatencySyncState.get()
+                runCatching {
+                    callback.onLatencySyncChanged(
+                        syncSnap.active,
+                        syncSnap.timestampOffsetMs,
+                        syncSnap.outputLatencyMs,
+                        syncSnap.streamMode
+                    )
+                }
             }
         }
 

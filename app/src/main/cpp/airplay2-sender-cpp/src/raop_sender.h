@@ -185,15 +185,18 @@ public:
     }
     uint32_t targetLatencyFrames() const { return latency_; }
     uint32_t receiverReportedLatencyFrames() const { return receiverReportedLatency_; }
+    uint32_t receiverOutputLatencyMs() const { return receiverOutputLatencyMs_; }
     uint32_t feedbackRttMs() const { return feedbackRttMs_; }
     uint64_t retransmitReqCount() const { return retransmitReqCount_; }
     uint64_t underrunCount() const { return underrunCount_; }
     uint64_t overrunTrimCount() const { return overrunTrimCount_; }
     size_t   stagedInputFrames() const { return inBuf_.size() / 2; }
+    double   smoothedBufferedFrames() const;
     const std::string& lastError() const { return lastError_; }
     uint32_t estimatedLatencyMs() const {
         const uint32_t frames = receiverReportedLatency_ > latency_ ? receiverReportedLatency_ : latency_;
-        return uint32_t((uint64_t(frames) * 1000ULL) / 44100ULL);
+        const uint32_t protoMs = uint32_t((uint64_t(frames) * 1000ULL) / 44100ULL);
+        return protoMs + receiverOutputLatencyMs_;
     }
 
 private:
@@ -390,6 +393,7 @@ private:
     bool     hasSteppedUp_ = false;
     uint32_t pendingStepUpLatency_ = 0;
     bool     pendingSyncAfterFlush_ = false;
+    bool     pendingMidStreamFlush_ = false;
     bool     awaitingMidStreamFlush_ = false;
     int      pendingFlushCseq_ = -1;
     std::string lastError_;
@@ -398,6 +402,7 @@ private:
     uint64_t diagNonZeroPkts_ = 0;
     uint32_t latency_ = 22050 + 44100;   // fixed RAOP latency (pyatv)
     uint32_t receiverReportedLatency_ = 0; // optional receiver Audio-Latency header (frames)
+    uint32_t receiverOutputLatencyMs_ = 0; // AP2 GET /info audioLatencies outputLatencyMicros -> ms
     uint16_t seq_ = 0;           // RTP sequence number
     bool     firstAudio_ = true; // marker bit on the first audio packet
     double   pendingVolumeDb_ = kNoVolume;   // setVolume before RECORD

@@ -27,6 +27,7 @@ data class EngineSnapshot(
     val volumePercent: Int = 35,
     val message: String = "",
     val localPipeLatencyMs: Long = AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS,
+    val hasReceivedTelemetry: Boolean = false,
     val feedbackRttMs: Int = 0,
     val retransmitCount: Int = 0,
     val underrunCount: Int = 0,
@@ -35,7 +36,8 @@ data class EngineSnapshot(
 
 class AirPlayNativeEngine(
     private val onSnapshotChanged: (EngineSnapshot) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    private val onNativeFlushHint: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val throttler = VolumeThrottler(50L)
@@ -61,6 +63,16 @@ class AirPlayNativeEngine(
     fun isCurrentSession(sessionId: Long): Boolean = sessionId == activeSessionId
 
     fun getNativeVersion(): String = runCatching { nativeGetVersion() }.getOrElse { "unloaded: ${it.message}" }
+
+    fun publishSyncStateToNative(active: Boolean, timestampOffsetMs: Long, outputLatencyMs: Long): Boolean {
+        return runCatching {
+            nativePublishSyncState(active, timestampOffsetMs, outputLatencyMs)
+        }.getOrDefault(false)
+    }
+
+    fun startNativeFlushListener() {
+        runCatching { nativeStartFlushListener() }
+    }
 
     fun startPipeSession(
         device: AirPlayDevice,
@@ -259,6 +271,7 @@ class AirPlayNativeEngine(
                 volumePercent = prev.volumePercent,
                 message = if (errorCode != 0) "$message (code=$errorCode)" else message,
                 localPipeLatencyMs = if (state == EngineState.STREAMING) prev.localPipeLatencyMs else AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS,
+                hasReceivedTelemetry = if (state == EngineState.STREAMING) prev.hasReceivedTelemetry else false,
                 feedbackRttMs = if (state == EngineState.STREAMING) prev.feedbackRttMs else 0,
                 retransmitCount = if (state == EngineState.STREAMING) prev.retransmitCount else 0,
                 underrunCount = if (state == EngineState.STREAMING) prev.underrunCount else 0,
@@ -297,7 +310,8 @@ class AirPlayNativeEngine(
             val retx = retransmitCount.coerceAtLeast(0)
             val under = underrunCount.coerceAtLeast(0)
             val trim = overrunTrimCount.coerceAtLeast(0)
-            if (prev.protocolLatencyMs == proto &&
+            if (prev.hasReceivedTelemetry &&
+                prev.protocolLatencyMs == proto &&
                 prev.localPipeLatencyMs == local &&
                 prev.feedbackRttMs == rtt &&
                 prev.retransmitCount == retx &&
@@ -311,6 +325,7 @@ class AirPlayNativeEngine(
                 snapshotSeq = seq,
                 protocolLatencyMs = proto,
                 localPipeLatencyMs = local,
+                hasReceivedTelemetry = true,
                 feedbackRttMs = rtt,
                 retransmitCount = retx,
                 underrunCount = under,
@@ -327,7 +342,14 @@ class AirPlayNativeEngine(
         onLog(line)
     }
 
+    @Suppress("unused")
+    private fun onNativeFlushRequested() {
+        onNativeFlushHint()
+    }
+
     private external fun nativeGetVersion(): String
+    private external fun nativePublishSyncState(active: Boolean, timestampOffsetMs: Long, outputLatencyMs: Long): Boolean
+    private external fun nativeStartFlushListener()
     private external fun nativeStartSession(
         sessionId: Long,
         host: String,

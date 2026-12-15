@@ -1,0 +1,6 @@
+id=hyperairplay_avsync
+name=HyperAirPlay Native A/V Sync (Zygisk)
+version=1.0.0
+versionCode=1
+author=HyperAirPlay
+description=System-wide native libaudioclient/AAudio/OpenSL ES A/V sync & instant FLUSH bridge for HyperAirPlay AirPlay 2.

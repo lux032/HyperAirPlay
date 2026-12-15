@@ -63,5 +63,30 @@ class LatencySyncStateTest {
         assertEquals(0L, reset.outputLatencyMs)
         assertEquals(AirPlayMath.DEFAULT_LOCAL_PIPE_LATENCY_MS, reset.localPipeLatencyMs)
         assertEquals("IDLE", reset.streamMode)
+
+        // Dynamic realSubmixMs update (clamped 0..80ms) aligns outputLatencyMs without shifting timestampOffsetMs
+        LatencySyncState.updateCalibrationOffsetMs(20L)
+        LatencySyncState.updateSession(active = true, streamMode = "REALTIME_96", protocolLatencyMs = 350L, localPipeLatencyMs = 40L)
+        val zeroSubmix = LatencySyncState.updateRealSubmixMs(-10L)
+        assertEquals(0L, zeroSubmix.realSubmixMs)
+        assertEquals(410L, zeroSubmix.timestampOffsetMs)
+        assertEquals(410L, zeroSubmix.outputLatencyMs)
+
+        val clampedSubmix = LatencySyncState.updateRealSubmixMs(150L)
+        assertEquals(80L, clampedSubmix.realSubmixMs)
+        assertEquals(410L, clampedSubmix.timestampOffsetMs)
+        assertEquals(490L, clampedSubmix.outputLatencyMs)
+
+        // Atomic updateCalibration updates both offset and realSubmixMs together
+        val atomicCal = LatencySyncState.updateCalibration(offsetMs = 35L, realSubmixMs = 18L)
+        assertEquals(35L, atomicCal.calibrationOffsetMs)
+        assertEquals(18L, atomicCal.realSubmixMs)
+        assertEquals(425L, atomicCal.timestampOffsetMs)
+        assertEquals(443L, atomicCal.outputLatencyMs)
+
+        // Restore default for subsequent tests
+        LatencySyncState.updateRealSubmixMs(AirPlayMath.DEFAULT_REALTIME_SUBMIX_MS)
+        LatencySyncState.updateCalibrationOffsetMs(0L)
+        LatencySyncState.resetSession()
     }
 }

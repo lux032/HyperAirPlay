@@ -6,8 +6,10 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 
+#include "hyperairplay_shm.h"
 #include "raop_loop.h"
 #include "raop_sender.h"
 #include "ring_buffer.h"
@@ -18,6 +20,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -322,6 +326,40 @@ std::mutex g_lifecycleMu;
 std::mutex g_ctxMu;
 std::shared_ptr<SessionContext> g_session;
 
+// Optional Zygisk native shared-memory bridge (memfd + flush eventfd passed via env vars).
+std::mutex g_shmMu;
+hyperairplay::SyncShmState* g_syncShm = nullptr;
+bool g_shmInitAttempted = false;
+std::atomic<bool> g_flushListenerStarted{false};
+
+int parseEnvFd(const char* name) {
+    const char* v = ::getenv(name);
+    if (!v || !*v) return -1;
+    char* end = nullptr;
+    const long fd = std::strtol(v, &end, 10);
+    if (!end || *end != '\0' || fd < 3 || fd > 65535) return -1;
+    return static_cast<int>(fd);
+}
+
+int64_t monotonicNowNs() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+}
+
+hyperairplay::SyncShmState* getOrMapSyncShmLocked() {
+    if (g_shmInitAttempted) return g_syncShm;
+    g_shmInitAttempted = true;
+    const char* addrStr = ::getenv(hyperairplay::kEnvShmAddr);
+    if (!addrStr || !*addrStr) return nullptr;
+    char* end = nullptr;
+    const unsigned long long addr = std::strtoull(addrStr, &end, 16);
+    if (!end || *end != '\0' || addr == 0ULL) return nullptr;
+    g_syncShm = reinterpret_cast<hyperairplay::SyncShmState*>(static_cast<uintptr_t>(addr));
+    LOGI("Attached pre-mapped Zygisk A/V sync shared memory (%p)", static_cast<void*>(g_syncShm));
+    return g_syncShm;
+}
+
 void stopSessionLocked(std::shared_ptr<SessionContext>& ctx) {
     if (!ctx) return;
     ctx->stopRequested.store(true, std::memory_order_release);
@@ -374,7 +412,80 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /* reserved */) {
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_hyperairplay_engine_AirPlayNativeEngine_nativeGetVersion(JNIEnv* env, jobject /* thiz */) {
-    return env->NewStringUTF("hyperairplay-0.2.0-ap2-realtime");
+    return env->NewStringUTF("hyperairplay-0.3.0-ap2-native-sync");
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_hyperairplay_engine_AirPlayNativeEngine_nativePublishSyncState(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jboolean active,
+    jlong timestampOffsetMs,
+    jlong outputLatencyMs
+) {
+    std::lock_guard<std::mutex> lk(g_shmMu);
+    auto* shm = getOrMapSyncShmLocked();
+    if (!shm) return JNI_FALSE;
+    hyperairplay::writeSyncShm(
+        shm,
+        active == JNI_TRUE,
+        static_cast<int64_t>(timestampOffsetMs),
+        static_cast<int64_t>(outputLatencyMs),
+        monotonicNowNs()
+    );
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_hyperairplay_engine_AirPlayNativeEngine_nativeStartFlushListener(
+    JNIEnv* env,
+    jobject thiz
+) {
+    const int flushFd = parseEnvFd(hyperairplay::kEnvFlushFd);
+    if (flushFd < 0) return;
+    if (g_flushListenerStarted.exchange(true, std::memory_order_acq_rel)) return;
+
+    jobject cbRef = env->NewGlobalRef(thiz);
+    jclass cls = env->GetObjectClass(thiz);
+    jmethodID onFlushMid = env->GetMethodID(cls, "onNativeFlushRequested", "()V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        onFlushMid = nullptr;
+    }
+    env->DeleteLocalRef(cls);
+    if (!cbRef || !onFlushMid) {
+        if (cbRef) env->DeleteGlobalRef(cbRef);
+        g_flushListenerStarted.store(false, std::memory_order_release);
+        return;
+    }
+
+    LOGI("Starting Zygisk native FLUSH eventfd listener (fd=%d)", flushFd);
+    std::thread([flushFd, cbRef, onFlushMid]() {
+        JniAttachment att;
+        JNIEnv* tEnv = att.env();
+        if (!tEnv) return;
+        pollfd pfd{};
+        pfd.fd = flushFd;
+        pfd.events = POLLIN;
+        for (;;) {
+            const int rc = ::poll(&pfd, 1, -1);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) break;
+            if (pfd.revents & POLLIN) {
+                uint64_t count = 0;
+                const ssize_t n = ::read(flushFd, &count, sizeof(count));
+                if (n > 0 && count > 0) {
+                    tEnv->CallVoidMethod(cbRef, onFlushMid);
+                    if (tEnv->ExceptionCheck()) {
+                        tEnv->ExceptionClear();
+                    }
+                }
+            }
+        }
+    }).detach();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -586,6 +697,7 @@ Java_com_hyperairplay_engine_AirPlayNativeEngine_nativeStartSession(
                 }
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    ctx->latestPipeBytes.store(0, std::memory_order_relaxed);
                     // If woken at a clean chunk boundary (got == 0) for FLUSH, handle
                     // immediately so stale flush flag never discards future post-FLUSH audio.
                     if (got == 0 && ctx->producerFlushRequested.load(std::memory_order_acquire)) {
@@ -811,16 +923,18 @@ Java_com_hyperairplay_engine_AirPlayNativeEngine_nativeStartSession(
                 const int protoMs = static_cast<int>(sender.estimatedLatencyMs());
                 const bool stepChanged = (lastReportedProtoMs > 0 && protoMs != lastReportedProtoMs);
                 if (stepChanged || (now - lastTelemetryAt) >= std::chrono::seconds(1)) {
-                    const size_t bufferedFrames = (ring->availableRead() / 2) + sender.stagedInputFrames();
-                    const double ringMs = (static_cast<double>(bufferedFrames) * 1000.0) / 44100.0;
+                    const double bufferedFrames = sender.smoothedBufferedFrames();
+                    const double ringMs = (bufferedFrames * 1000.0) / 44100.0;
                     const int pipeBytes = ownedFd >= 0 ? ctx->latestPipeBytes.load(std::memory_order_relaxed) : 0;
                     const double pipeMs = (pipeBytes > 0)
                         ? (static_cast<double>(pipeBytes) * 1000.0) / (44100.0 * 4.0)
                         : 0.0;
-                    const double captureResidualMs = (ownedFd >= 0) ? 12.0 : 0.0;
+                    // ~14ms average r_submix HAL burst + AudioRecord read residual (ringMs already
+                    // includes staged frames sampled prior to immediate UDP TX).
+                    const double captureResidualMs = (ownedFd >= 0) ? 14.0 : 0.0;
                     const int localMs = std::clamp<int>(
                         static_cast<int>(std::lround(captureResidualMs + pipeMs + ringMs)),
-                        ownedFd >= 0 ? 8 : 0,
+                        ownedFd >= 0 ? 10 : 0,
                         250);
                     const int rttMs = static_cast<int>(sender.feedbackRttMs());
                     const int retxCount = static_cast<int>(

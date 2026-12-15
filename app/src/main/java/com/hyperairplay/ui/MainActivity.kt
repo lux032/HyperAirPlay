@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
@@ -33,6 +34,7 @@ import com.hyperairplay.discovery.DeviceCompatibility
 import com.hyperairplay.engine.AirPlayMath
 import com.hyperairplay.engine.EngineState
 import com.hyperairplay.service.AcousticCalibrator
+import com.hyperairplay.service.AcousticCalibratorMath
 import com.hyperairplay.service.DiagnosticLogBuffer
 import com.hyperairplay.service.HyperAirPlayCoordinator
 import com.hyperairplay.sync.LatencySyncState
@@ -58,6 +60,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
     // Built-in visual-audio clap/flash sync tester (zero permissions)
     private val clapRunning = AtomicBoolean(false)
     private val lastClickPlayheadNs = AtomicLong(0L)
+    private val lastClickUsingTimestamp = AtomicBoolean(false)
     private var clapAudioThread: Thread? = null
     private var clapAudioTrack: AudioTrack? = null
     private val clapFrameCallback = object : Choreographer.FrameCallback {
@@ -280,9 +283,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
                     binding.btnAutoCalibrate.text = "一键麦克风自动校准"
                     binding.tvAutoCalStatus.visibility = View.VISIBLE
                     if (result.success) {
-                        val sign = if (result.suggestedOffsetMs > 0) "+" else ""
-                        binding.tvAutoCalStatus.text =
-                            "校准成功：实测总延迟 ${result.measuredTotalMs}ms，已自动应用微调 ${sign}${result.suggestedOffsetMs}ms (${result.message})"
+                        binding.tvAutoCalStatus.text = "校准成功：${result.message}"
                     } else {
                         binding.tvAutoCalStatus.text = "校准未完成：${result.message}"
                     }
@@ -295,6 +296,7 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
     private fun startClapTest() {
         if (!clapRunning.compareAndSet(false, true)) return
         lastClickPlayheadNs.set(0L)
+        lastClickUsingTimestamp.set(false)
         binding.btnClapTest.text = "停止打板测试"
         binding.clapTestContainer.visibility = View.VISIBLE
         binding.viewClapFlash.setBackgroundColor(CLAP_COLOR_IDLE)
@@ -343,7 +345,19 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
 
             clapAudioTrack = track
             val clickChunk = buildClickPcmChunk(sampleRate, chunkFrames)
-            val silenceChunk = ShortArray(chunkFrames)
+            // ±12 LSB (-68 dBFS) background keeps RaopSender in active steady-state buffering
+            // identical to continuous video playback instead of silence-trimmed idle ring.
+            val ditherChunk = ShortArray(chunkFrames) { idx ->
+                when (idx and 3) {
+                    0 -> 12
+                    2 -> -12
+                    else -> 0
+                }
+            }
+            val playTs = AudioTimestamp()
+            var prevTsFrame = -1L
+            var prevTsNano = -1L
+            var hasAdvancingTs = false
             var writtenFrames = 0L
             var chunkIndex = 0L
 
@@ -353,12 +367,46 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
                     val isClickBeat = (chunkIndex % CLAP_CHUNKS_PER_BEAT) == 0L
                     if (isClickBeat) {
                         val nowNs = System.nanoTime()
-                        val headPos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                        val queuedFrames = (writtenFrames - headPos).coerceAtLeast(0L)
-                        val playheadExitNs = nowNs + (queuedFrames * 1_000_000_000L) / sampleRate
-                        lastClickPlayheadNs.set(playheadExitNs)
+                        val gotTs = runCatching { track.getTimestamp(playTs) }.getOrDefault(false)
+                        if (gotTs && AcousticCalibratorMath.isSaneTrackTimestamp(
+                                playTs.framePosition,
+                                playTs.nanoTime,
+                                writtenFrames,
+                                nowNs,
+                                sampleRate
+                            )
+                        ) {
+                            if (prevTsFrame > 0L && AcousticCalibratorMath.isAdvancingTimestamp(
+                                    prevTsFrame,
+                                    prevTsNano,
+                                    playTs.framePosition,
+                                    playTs.nanoTime,
+                                    sampleRate
+                                )
+                            ) {
+                                hasAdvancingTs = true
+                            }
+                            prevTsFrame = playTs.framePosition
+                            prevTsNano = playTs.nanoTime
+                        }
+                        if (hasAdvancingTs && prevTsFrame > 0L) {
+                            val tsExitNs = AcousticCalibratorMath.projectTimestampNs(
+                                anchorFrame = prevTsFrame,
+                                anchorNanoTime = prevTsNano,
+                                targetFrame = writtenFrames,
+                                sampleRate = sampleRate
+                            )
+                            lastClickUsingTimestamp.set(true)
+                            lastClickPlayheadNs.set(tsExitNs)
+                        } else {
+                            val headPos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                            val queuedFrames = (writtenFrames - headPos).coerceAtLeast(0L)
+                            val playheadExitNs = nowNs + (queuedFrames * 1_000_000_000L) / sampleRate
+                            lastClickUsingTimestamp.set(false)
+                            lastClickPlayheadNs.set(playheadExitNs)
+                        }
                     }
-                    val buf = if (isClickBeat) clickChunk else silenceChunk
+                    val buf = if (isClickBeat) clickChunk else ditherChunk
                     val written = track.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING)
                     if (written <= 0) break
                     writtenFrames += written
@@ -396,7 +444,14 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
         val playheadNs = lastClickPlayheadNs.get()
         if (playheadNs <= 0L) return
         val syncSnap = LatencySyncState.get()
-        val visualDelayMs = if (syncSnap.active) syncSnap.outputLatencyMs else 0L
+        val usingTs = lastClickUsingTimestamp.get()
+        val visualDelayMs = if (!syncSnap.active) {
+            0L
+        } else if (usingTs) {
+            syncSnap.timestampOffsetMs
+        } else {
+            syncSnap.outputLatencyMs
+        }
         val targetNs = playheadNs + visualDelayMs * 1_000_000L
         val deltaMs = (frameTimeNanos - targetNs) / 1_000_000.0
 
@@ -414,8 +469,9 @@ class MainActivity : AppCompatActivity(), HyperAirPlayCoordinator.UiListener {
             else -> CLAP_COLOR_IDLE
         }
         binding.viewClapFlash.setBackgroundColor(color)
+        val clockLabel = if (usingTs) "getTimestamp" else "playbackHead"
         binding.tvClapStatus.text =
-            "打板中 (1Hz)：画面闪烁延迟 ${visualDelayMs}ms（含 r_submix ${syncSnap.realSubmixMs}ms），拖动滑块使绿闪与音箱滴声重合"
+            "打板中 (1Hz, $clockLabel)：画面延迟 ${visualDelayMs}ms；若绿闪比滴声早点 +5ms，反之点 -5ms"
     }
 
     private fun buildClickPcmChunk(sampleRate: Int, chunkFrames: Int): ShortArray {

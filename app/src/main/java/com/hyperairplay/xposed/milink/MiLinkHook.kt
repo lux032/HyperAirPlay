@@ -130,6 +130,25 @@ object MiLinkHook {
             val id = deviceId ?: return
             binders[id]?.updateVolume(volumePercent)
         }
+
+        override fun onLatencySyncChanged(
+            active: Boolean,
+            timestampOffsetMs: Long,
+            outputLatencyMs: Long,
+            streamMode: String?
+        ) {
+            val ctx = serviceContext ?: return
+            val ok = LatencySyncProvider.writeGlobalSyncSettings(
+                context = ctx,
+                active = active,
+                timestampOffsetMs = timestampOffsetMs,
+                outputLatencyMs = outputLatencyMs
+            )
+            log(
+                "Synced Settings.Global (ok=$ok): active=$active ts=${timestampOffsetMs}ms " +
+                    "out=${outputLatencyMs}ms mode=${streamMode.orEmpty()}"
+            )
+        }
     }
 
     private val bridgeConnection = object : ServiceConnection {
